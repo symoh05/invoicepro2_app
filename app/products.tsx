@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -16,10 +16,33 @@ import {
   Dimensions,
 } from 'react-native';
 import Icon from 'react-native-vector-icons/FontAwesome6';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import NetInfo from '@react-native-community/netinfo';
+import { useTheme } from './contexts/ThemeContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const { width, height } = Dimensions.get('window');
+
+// Cache key
+const CACHE_KEYS = {
+  PRODUCTS: '@cache:products',
+};
+
+// Light theme shadow
+const lightShadow = {
+  ...Platform.select({
+    ios: {
+      shadowColor: '#000000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.08,
+      shadowRadius: 4,
+    },
+    android: {
+      elevation: 2,
+    },
+  }),
+};
 
 // Supabase configuration
 const supabaseUrl = 'https://balpwwwsmekiwtznuqnd.supabase.co';
@@ -54,78 +77,19 @@ type Product = {
   created_at: string;
 };
 
-// Shimmer Components
-const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number | string; height: number; style?: any; borderRadius?: number }) => {
-  const shimmerAnim = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    Animated.loop(
-      Animated.sequence([
-        Animated.timing(shimmerAnim, {
-          toValue: 1,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-        Animated.timing(shimmerAnim, {
-          toValue: 0,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-      ])
-    ).start();
-  }, []);
-
-  const translateX = shimmerAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-200, 200],
-  });
-
-  return (
-    <View style={[{ width, height, backgroundColor: '#1a1c21', borderRadius, overflow: 'hidden' }, style]}>
-      <Animated.View
-        style={{
-          width: '100%',
-          height: '100%',
-          backgroundColor: 'rgba(255, 255, 255, 0.08)',
-          transform: [{ translateX }],
-        }}
-      />
-    </View>
-  );
-};
-
-const ShimmerProductCard = () => (
-  <View style={[styles.productCard, { backgroundColor: '#000000', borderColor: '#24262B' }]}>
-    <View style={styles.productHeader}>
-      <View style={styles.productTitleContainer}>
-        <ShimmerLine width={16} height={16} borderRadius={4} />
-        <ShimmerLine width={150} height={18} borderRadius={4} />
-      </View>
-      <ShimmerLine width={60} height={28} borderRadius={6} />
-    </View>
-    <ShimmerLine width="100%" height={40} borderRadius={4} style={{ marginBottom: 12 }} />
-    <View style={styles.productDetails}>
-      <ShimmerLine width={120} height={14} borderRadius={4} />
-      <ShimmerLine width={100} height={14} borderRadius={4} />
-      <ShimmerLine width={80} height={20} borderRadius={4} />
-    </View>
-  </View>
-);
-
-const ShimmerStatsCard = () => (
-  <View style={styles.statItem}>
-    <ShimmerLine width={40} height={40} borderRadius={20} />
-    <View style={styles.statInfo}>
-      <ShimmerLine width={50} height={18} borderRadius={4} style={{ marginBottom: 4 }} />
-      <ShimmerLine width={60} height={12} borderRadius={4} />
-    </View>
-  </View>
-);
+// GLOBAL CACHE - persists across component remounts
+let cachedProducts: Product[] = [];
+let cacheLoaded = false;
+let isFetching = false;
+let lastFetchTime = 0;
+const FETCH_DEBOUNCE_MS = 10000;
 
 export default function ProductsScreen() {
   const router = useRouter();
-  const [products, setProducts] = useState<Product[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
+  const [products, setProducts] = useState<Product[]>(cachedProducts);
+  const [loading, setLoading] = useState(!cacheLoaded);
   const [refreshing, setRefreshing] = useState(false);
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -140,6 +104,7 @@ export default function ProductsScreen() {
   const [showNetworkAlert, setShowNetworkAlert] = useState(false);
   const [networkAlertType, setNetworkAlertType] = useState<'error' | 'success'>('error');
   const networkAlertAnim = useRef(new Animated.Value(0)).current;
+  const fadeAnim = useRef(new Animated.Value(0)).current;
 
   // Form state
   const [formData, setFormData] = useState({
@@ -149,6 +114,178 @@ export default function ProductsScreen() {
     category: '',
     stock: '',
   });
+
+  // Shimmer Components
+  const ShimmerBlock = ({ width, height, isDark, style }: { width: number | string; height: number; isDark: boolean; style?: any }) => {
+    const baseColor = isDark ? '#1a1c21' : '#E5E5E5';
+    return (
+      <View style={[{ width, height, backgroundColor: baseColor, borderRadius: 7 }, style]} />
+    );
+  };
+
+  const ShimmerStatsCard = ({ isDark }: { isDark: boolean }) => (
+    <View style={[styles.statItem, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5' }]}>
+      <ShimmerBlock width={40} height={40} isDark={isDark} style={{ borderRadius: 20 }} />
+      <View style={styles.statInfo}>
+        <ShimmerBlock width={50} height={16} isDark={isDark} style={{ marginBottom: 4 }} />
+        <ShimmerBlock width={60} height={11} isDark={isDark} />
+      </View>
+    </View>
+  );
+
+  const ShimmerProductCard = ({ isDark }: { isDark: boolean }) => (
+    <View style={[styles.productCard, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5' }]}>
+      <View style={styles.productHeader}>
+        <View style={styles.productTitleContainer}>
+          <ShimmerBlock width={16} height={16} isDark={isDark} style={{ borderRadius: 4 }} />
+          <ShimmerBlock width={150} height={16} isDark={isDark} />
+        </View>
+        <View style={styles.productActions}>
+          <ShimmerBlock width={32} height={32} isDark={isDark} style={{ borderRadius: 6 }} />
+          <ShimmerBlock width={32} height={32} isDark={isDark} style={{ borderRadius: 6 }} />
+        </View>
+      </View>
+      <ShimmerBlock width="100%" height={40} isDark={isDark} style={{ marginBottom: 10, borderRadius: 4 }} />
+      <View style={styles.productDetails}>
+        <View style={styles.detailRow}>
+          <ShimmerBlock width={100} height={12} isDark={isDark} />
+          <ShimmerBlock width={70} height={12} isDark={isDark} />
+        </View>
+        <View style={[styles.priceRow, { borderTopColor: isDark ? '#333333' : '#E5E5E5' }]}>
+          <ShimmerBlock width={40} height={13} isDark={isDark} />
+          <ShimmerBlock width={80} height={18} isDark={isDark} />
+        </View>
+      </View>
+    </View>
+  );
+
+  // ============ CACHE FUNCTIONS ============
+  
+  const loadFromCache = async () => {
+    try {
+      const cached = await AsyncStorage.getItem(CACHE_KEYS.PRODUCTS);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        cachedProducts = parsed;
+        setProducts(parsed);
+        cacheLoaded = true;
+        setLoading(false);
+        console.log('✅ Loaded products from cache');
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('Error loading products from cache:', error);
+      return false;
+    }
+  };
+
+  const saveToCache = async (productsData: Product[]) => {
+    try {
+      await AsyncStorage.setItem(CACHE_KEYS.PRODUCTS, JSON.stringify(productsData));
+      cachedProducts = productsData;
+      setProducts(productsData);
+      console.log('💾 Saved products to cache');
+    } catch (error) {
+      console.error('Error saving products to cache:', error);
+    }
+  };
+
+  // ============ DATA LOADING ============
+  
+  const loadProducts = async () => {
+    if (isFetching) return;
+    
+    const now = Date.now();
+    if (now - lastFetchTime < FETCH_DEBOUNCE_MS && cacheLoaded) {
+      console.log('⏳ Skipping fetch - too soon (debounced)');
+      return;
+    }
+    
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      showNetworkMessage('error');
+      if (!cacheLoaded) setLoading(false);
+      return;
+    }
+
+    try {
+      isFetching = true;
+      lastFetchTime = now;
+      console.log('🌐 Fetching products from Supabase...');
+      
+      const client = getSupabaseClient();
+      if (!client) return;
+
+      const { data, error } = await client
+        .from(tableName)
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        if (error.message.includes('does not exist')) {
+          await checkAvailableTables();
+          return;
+        }
+        throw error;
+      }
+      
+      const productsData = data || [];
+      await saveToCache(productsData);
+      cacheLoaded = true;
+      console.log('✅ Products fetched and cached');
+    } catch (error: any) {
+      console.error('Load products error:', error);
+      if (!cacheLoaded) {
+        if (!isConnected) {
+          showNetworkMessage('error');
+        } else {
+          Alert.alert('Error', 'Failed to load products: ' + error.message);
+        }
+      }
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+      isFetching = false;
+    }
+  };
+
+  // Initialize - load from cache first
+  const initialize = async () => {
+    setLoading(true);
+    const hasCache = await loadFromCache();
+    
+    if (hasCache) {
+      // Background fetch
+      loadProducts();
+    } else {
+      // No cache - fetch from network
+      await loadProducts();
+    }
+  };
+
+  const checkAvailableTables = async () => {
+    try {
+      const client = getSupabaseClient();
+      if (!client) return;
+
+      const possibleTables = ['products', 'inventory', 'items'];
+
+      for (const table of possibleTables) {
+        const { data, error } = await client
+          .from(table)
+          .select('id')
+          .limit(1);
+
+        if (!error && data !== null) {
+          setTableName(table);
+          return;
+        }
+      }
+    } catch (error) {
+      console.error('Error checking tables:', error);
+    }
+  };
 
   // Network status monitoring
   useEffect(() => {
@@ -168,6 +305,12 @@ export default function ProductsScreen() {
       
       setIsConnected(newIsConnected);
     });
+
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 500,
+      useNativeDriver: true,
+    }).start();
 
     return () => unsubscribe();
   }, [isConnected]);
@@ -199,144 +342,41 @@ export default function ProductsScreen() {
     });
   };
 
-  const renderNetworkAlert = () => {
-    if (!showNetworkAlert) return null;
-
-    const isError = networkAlertType === 'error';
-    const backgroundColor = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    const borderColor = isError ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
-    const iconColor = isError ? '#ef4444' : '#10b981';
-    const iconName = isError ? 'wifi-slash' : 'wifi';
-    const title = isError ? 'No Network Connection' : 'Connection Restored';
-    const message = isError ? 'Check your internet connection' : 'Syncing with server...';
-
-    return (
-      <Animated.View 
-        style={[
-          styles.networkAlert,
-          {
-            backgroundColor,
-            borderColor,
-            opacity: networkAlertAnim,
-            transform: [{
-              translateY: networkAlertAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [-20, 0]
-              })
-            }]
-          }
-        ]}
-      >
-        <View style={styles.networkAlertContent}>
-          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}>
-            <Icon name={iconName} size={16} color={iconColor} />
-          </View>
-          <View style={styles.networkAlertText}>
-            <Text style={[styles.networkAlertTitle, { color: iconColor }]}>
-              {title}
-            </Text>
-            <Text style={styles.networkAlertMessage}>
-              {message}
-            </Text>
-          </View>
-          <TouchableOpacity 
-            onPress={hideNetworkMessage}
-            style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}
-          >
-            <Icon name="xmark" size={14} color={iconColor} />
-          </TouchableOpacity>
-        </View>
-      </Animated.View>
-    );
-  };
-
-  // Set client-side flag
+  // Set client-side flag and initialize
   useEffect(() => {
     setIsClient(true);
   }, []);
 
-  // Check for available tables and load data
+  // Initialize on mount
   useEffect(() => {
     if (!isClient) return;
-
-    const initialize = async () => {
+    
+    const init = async () => {
       try {
         await checkAvailableTables();
-        await loadProducts();
+        await initialize();
       } catch (error) {
         console.error('Error initializing:', error);
         Alert.alert('Error', 'Failed to connect to database.');
-      } finally {
         setLoading(false);
       }
     };
 
-    initialize();
+    init();
   }, [isClient]);
 
-  const checkAvailableTables = async () => {
-    try {
-      const client = getSupabaseClient();
-      if (!client) return;
-
-      const possibleTables = ['products', 'inventory', 'items'];
-
-      for (const table of possibleTables) {
-        const { data, error } = await client
-          .from(table)
-          .select('id')
-          .limit(1);
-
-        if (!error && data !== null) {
-          setTableName(table);
-          return;
+  // On focus - background refresh
+  useFocusEffect(
+    useCallback(() => {
+      console.log('📍 Products screen focused');
+      NetInfo.fetch().then(networkState => {
+        if (networkState.isConnected && cacheLoaded) {
+          loadProducts();
         }
-      }
-    } catch (error) {
-      console.error('Error checking tables:', error);
-    }
-  };
-
-  const loadProducts = async () => {
-    const networkState = await NetInfo.fetch();
-    if (!networkState.isConnected) {
-      showNetworkMessage('error');
-      setLoading(false);
-      setRefreshing(false);
-      return;
-    }
-
-    try {
-      setRefreshing(true);
-      const client = getSupabaseClient();
-      if (!client) return;
-
-      const { data, error } = await client
-        .from(tableName)
-        .select('*')
-        .order('created_at', { ascending: false });
-
-      if (error) {
-        if (error.message.includes('does not exist')) {
-          await checkAvailableTables();
-          return;
-        }
-        throw error;
-      }
-      
-      setProducts(data || []);
-    } catch (error: any) {
-      console.error('Load products error:', error);
-      if (!isConnected) {
-        showNetworkMessage('error');
-      } else {
-        Alert.alert('Error', 'Failed to load products: ' + error.message);
-      }
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  };
+      });
+      return () => {};
+    }, [])
+  );
 
   const handleInputChange = (field: string, value: string) => {
     setFormData(prev => ({
@@ -485,41 +525,92 @@ export default function ProductsScreen() {
     }
   };
 
+  const renderNetworkAlert = () => {
+    if (!showNetworkAlert) return null;
+
+    const isError = networkAlertType === 'error';
+    const backgroundColor = isError ? `${colors.error}20` : `${colors.success}20`;
+    const borderColor = isError ? `${colors.error}40` : `${colors.success}40`;
+    const iconColor = isError ? colors.error : colors.success;
+    const iconName = isError ? 'wifi-slash' : 'wifi';
+    const title = isError ? 'No Network Connection' : 'Connection Restored';
+    const message = isError ? 'Showing cached data' : 'Syncing with server...';
+
+    return (
+      <Animated.View 
+        style={[
+          styles.networkAlert,
+          {
+            backgroundColor,
+            borderColor,
+            opacity: networkAlertAnim,
+            transform: [{
+              translateY: networkAlertAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [-20, 0]
+              })
+            }]
+          }
+        ]}
+      >
+        <View style={styles.networkAlertContent}>
+          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}>
+            <Icon name={iconName} size={16} color={iconColor} />
+          </View>
+          <View style={styles.networkAlertText}>
+            <Text style={[styles.networkAlertTitle, { color: iconColor, fontFamily: 'Orbitron-Bold' }]}>
+              {title}
+            </Text>
+            <Text style={[styles.networkAlertMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              {message}
+            </Text>
+          </View>
+          <TouchableOpacity 
+            onPress={hideNetworkMessage}
+            style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}
+          >
+            <Icon name="xmark" size={14} color={iconColor} />
+          </TouchableOpacity>
+        </View>
+      </Animated.View>
+    );
+  };
+
   const renderHeader = () => (
-    <View style={[styles.header]}>
+    <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
       <View style={styles.headerContent}>
         <TouchableOpacity
-          style={styles.backButton}
+          style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}
           onPress={() => router.back()}
         >
-          <Icon name="chevron-left" size={20} color="#C3B1E1" />
+          <Icon name="arrow-left" size={20} color={colors.text} />
         </TouchableOpacity>
         <View style={styles.logo}>
-          <Icon name="box" size={20} color="#C3B1E1" />
-          <Text style={styles.logoText}>Products</Text>
+          <Icon name="box" size={20} color={colors.text} />
+          <Text style={[styles.logoText, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Products</Text>
         </View>
         <TouchableOpacity
-          style={styles.refreshButton}
+          style={[styles.refreshButton, { backgroundColor: `${colors.text}10` }]}
           onPress={loadProducts}
         >
-          <Icon name="rotate" size={16} color="#C3B1E1" />
+          <Icon name="rotate" size={16} color={colors.text} />
         </TouchableOpacity>
       </View>
       {!isConnected && (
-        <View style={styles.offlineBadge}>
-          <Icon name="wifi-slash" size={10} color="#ef4444" />
-          <Text style={styles.offlineBadgeText}>Offline Mode</Text>
+        <View style={[styles.offlineBadge, { backgroundColor: `${colors.error}20` }]}>
+          <Icon name="wifi-slash" size={10} color={colors.error} />
+          <Text style={[styles.offlineBadgeText, { color: colors.error, fontFamily: 'Orbitron-Regular' }]}>Offline Mode</Text>
         </View>
       )}
     </View>
   );
 
   const renderProductItem = ({ item }: { item: Product }) => (
-    <View style={styles.productCard}>
+    <View style={[styles.productCard, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
       <View style={styles.productHeader}>
         <View style={styles.productTitleContainer}>
-          <Icon name="box" size={16} color="#C3B1E1" />
-          <Text style={styles.productName} numberOfLines={1}>
+          <Icon name="box" size={16} color={colors.textMuted} />
+          <Text style={[styles.productName, { color: colors.text, fontFamily: 'Orbitron-Bold' }]} numberOfLines={1}>
             {item.name}
           </Text>
         </View>
@@ -540,7 +631,7 @@ export default function ProductsScreen() {
       </View>
 
       {item.description ? (
-        <Text style={styles.productDescription} numberOfLines={2}>
+        <Text style={[styles.productDescription, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]} numberOfLines={2}>
           {item.description}
         </Text>
       ) : null}
@@ -548,21 +639,22 @@ export default function ProductsScreen() {
       <View style={styles.productDetails}>
         <View style={styles.detailRow}>
           <View style={styles.detailItem}>
-            <Icon name="tag" size={12} color="#8E8E93" />
-            <Text style={styles.detailLabel}>Category:</Text>
-            <Text style={styles.detailValue}>
+            <Icon name="tag" size={12} color={colors.textMuted} />
+            <Text style={[styles.detailLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Category:</Text>
+            <Text style={[styles.detailValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>
               {item.category || 'Uncategorized'}
             </Text>
           </View>
           <View style={styles.detailItem}>
-            <Icon name="layer-group" size={12} color="#8E8E93" />
-            <Text style={styles.detailLabel}>Stock:</Text>
+            <Icon name="layer-group" size={12} color={colors.textMuted} />
+            <Text style={[styles.detailLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Stock:</Text>
             <Text
               style={[
                 styles.stockValue,
-                item.stock === 0 && { color: '#ef4444' },
-                item.stock > 0 && item.stock <= 5 && { color: '#f59e0b' },
-                item.stock > 5 && { color: '#10b981' },
+                { fontFamily: 'Orbitron-Bold' },
+                item.stock === 0 && { color: colors.error },
+                item.stock > 0 && item.stock <= 5 && { color: colors.warning },
+                item.stock > 5 && { color: colors.success },
               ]}
             >
               {item.stock}
@@ -570,9 +662,9 @@ export default function ProductsScreen() {
           </View>
         </View>
 
-        <View style={styles.priceRow}>
-          <Text style={styles.priceLabel}>Price:</Text>
-          <Text style={styles.priceValue}>
+        <View style={[styles.priceRow, { borderTopColor: colors.border }]}>
+          <Text style={[styles.priceLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Price:</Text>
+          <Text style={[styles.priceValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
             KES {parseFloat(item.price.toString()).toLocaleString('en-KE', {
               minimumFractionDigits: 2,
               maximumFractionDigits: 2,
@@ -593,20 +685,20 @@ export default function ProductsScreen() {
         resetForm();
       }}
     >
-      <SafeAreaView style={styles.fullModalContainer}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
+      <SafeAreaView style={[styles.fullModalContainer, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
         
-        <View style={styles.fullModalHeader}>
+        <View style={[styles.fullModalHeader, { borderBottomColor: colors.border }]}>
           <TouchableOpacity
-            style={styles.fullModalCloseButton}
+            style={[styles.fullModalCloseButton, { backgroundColor: `${colors.text}10` }]}
             onPress={() => {
               setIsModalVisible(false);
               resetForm();
             }}
           >
-            <Icon name="times" size={24} color="#8E8E93" />
+            <Icon name="times" size={20} color={colors.text} />
           </TouchableOpacity>
-          <Text style={styles.fullModalTitle}>
+          <Text style={[styles.fullModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
             {isEditing ? 'Edit Product' : 'Add New Product'}
           </Text>
           <View style={{ width: 40 }} />
@@ -618,15 +710,15 @@ export default function ProductsScreen() {
           contentContainerStyle={styles.fullModalContent}
         >
           <View style={styles.formGroup}>
-            <Text style={styles.formLabel}>
+            <Text style={[styles.formLabel, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>
               Product Name <Text style={styles.requiredStar}>*</Text>
             </Text>
-            <View style={styles.inputContainer}>
-              <Icon name="box" size={18} color="#C3B1E1" style={styles.inputIcon} />
+            <View style={[styles.inputContainer, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+              <Icon name="box" size={18} color={colors.textMuted} style={styles.inputIcon} />
               <TextInput
-                style={styles.input}
+                style={[styles.input, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
                 placeholder="Enter product name"
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={colors.textMuted}
                 value={formData.name}
                 onChangeText={(text) => handleInputChange('name', text)}
               />
@@ -634,13 +726,13 @@ export default function ProductsScreen() {
           </View>
 
           <View style={styles.formGroup}>
-            <Text style={styles.formLabel}>Description</Text>
-            <View style={[styles.inputContainer, styles.textareaContainer]}>
-              <Icon name="file-lines" size={18} color="#C3B1E1" style={styles.inputIcon} />
+            <Text style={[styles.formLabel, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Description</Text>
+            <View style={[styles.inputContainer, styles.textareaContainer, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+              <Icon name="file-lines" size={18} color={colors.textMuted} style={styles.inputIcon} />
               <TextInput
-                style={[styles.input, styles.textarea]}
+                style={[styles.input, styles.textarea, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
                 placeholder="Enter product description"
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={colors.textMuted}
                 value={formData.description}
                 onChangeText={(text) => handleInputChange('description', text)}
                 multiline={true}
@@ -650,13 +742,13 @@ export default function ProductsScreen() {
           </View>
 
           <View style={styles.formGroup}>
-            <Text style={styles.formLabel}>Category</Text>
-            <View style={styles.inputContainer}>
-              <Icon name="tag" size={18} color="#C3B1E1" style={styles.inputIcon} />
+            <Text style={[styles.formLabel, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Category</Text>
+            <View style={[styles.inputContainer, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+              <Icon name="tag" size={18} color={colors.textMuted} style={styles.inputIcon} />
               <TextInput
-                style={styles.input}
+                style={[styles.input, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
                 placeholder="e.g., Electronics, Clothing, Food"
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={colors.textMuted}
                 value={formData.category}
                 onChangeText={(text) => handleInputChange('category', text)}
               />
@@ -664,15 +756,15 @@ export default function ProductsScreen() {
           </View>
 
           <View style={styles.formGroup}>
-            <Text style={styles.formLabel}>
+            <Text style={[styles.formLabel, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>
               Price (KES) <Text style={styles.requiredStar}>*</Text>
             </Text>
-            <View style={styles.inputContainer}>
-              <Icon name="money-bill" size={18} color="#C3B1E1" style={styles.inputIcon} />
+            <View style={[styles.inputContainer, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+              <Icon name="money-bill" size={18} color={colors.textMuted} style={styles.inputIcon} />
               <TextInput
-                style={styles.input}
+                style={[styles.input, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
                 placeholder="0.00"
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={colors.textMuted}
                 value={formData.price}
                 onChangeText={(text) => handleInputChange('price', text)}
                 keyboardType="decimal-pad"
@@ -681,13 +773,13 @@ export default function ProductsScreen() {
           </View>
 
           <View style={styles.formGroup}>
-            <Text style={styles.formLabel}>Stock Quantity</Text>
-            <View style={styles.inputContainer}>
-              <Icon name="layer-group" size={18} color="#C3B1E1" style={styles.inputIcon} />
+            <Text style={[styles.formLabel, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Stock Quantity</Text>
+            <View style={[styles.inputContainer, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+              <Icon name="layer-group" size={18} color={colors.textMuted} style={styles.inputIcon} />
               <TextInput
-                style={styles.input}
+                style={[styles.input, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
                 placeholder="0"
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={colors.textMuted}
                 value={formData.stock}
                 onChangeText={(text) => handleInputChange('stock', text)}
                 keyboardType="number-pad"
@@ -696,21 +788,21 @@ export default function ProductsScreen() {
           </View>
         </ScrollView>
 
-        <View style={styles.fullModalFooter}>
+        <View style={[styles.fullModalFooter, { borderTopColor: colors.border, paddingBottom: insets.bottom + 20 }]}>
           <TouchableOpacity
-            style={[styles.fullModalButton, styles.cancelFullButton]}
+            style={[styles.fullModalButton, styles.cancelFullButton, { backgroundColor: colors.cardSecondary, borderColor: colors.border }, !isDark && lightShadow]}
             onPress={() => {
               setIsModalVisible(false);
               resetForm();
             }}
           >
-            <Text style={styles.cancelFullButtonText}>Cancel</Text>
+            <Text style={[styles.cancelFullButtonText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.fullModalButton, styles.submitFullButton]}
+            style={[styles.fullModalButton, styles.submitFullButton, { backgroundColor: colors.primary }]}
             onPress={handleSubmit}
           >
-            <Text style={styles.submitFullButtonText}>
+            <Text style={[styles.submitFullButtonText, { color: '#FFFFFF', fontFamily: 'Orbitron-Bold' }]}>
               {isEditing ? 'Update Product' : 'Add Product'}
             </Text>
           </TouchableOpacity>
@@ -727,34 +819,34 @@ export default function ProductsScreen() {
       onRequestClose={() => setShowDeleteModal(false)}
     >
       <View style={styles.deleteModalOverlay}>
-        <View style={styles.deleteModalContent}>
+        <View style={[styles.deleteModalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
           <View style={styles.deleteModalIconContainer}>
-            <View style={styles.deleteModalIcon}>
-              <Icon name="trash" size={40} color="#ef4444" />
+            <View style={[styles.deleteModalIcon, { backgroundColor: `${colors.error}20`, borderColor: colors.error }]}>
+              <Icon name="trash" size={40} color={colors.error} />
             </View>
           </View>
           
-          <Text style={styles.deleteModalTitle}>Delete Product</Text>
-          <Text style={styles.deleteModalMessage}>
+          <Text style={[styles.deleteModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Delete Product</Text>
+          <Text style={[styles.deleteModalMessage, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>
             Are you sure you want to delete "{productToDelete?.name}"?
           </Text>
-          <Text style={styles.deleteModalWarning}>
+          <Text style={[styles.deleteModalWarning, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
             This action cannot be undone.
           </Text>
           
           <View style={styles.deleteModalButtons}>
             <TouchableOpacity
-              style={[styles.deleteModalButton, styles.deleteModalCancelButton]}
+              style={[styles.deleteModalButton, styles.deleteModalCancelButton, { backgroundColor: colors.cardSecondary, borderColor: colors.border }]}
               onPress={() => setShowDeleteModal(false)}
             >
-              <Text style={styles.deleteModalCancelText}>Cancel</Text>
+              <Text style={[styles.deleteModalCancelText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
             </TouchableOpacity>
             <TouchableOpacity
-              style={[styles.deleteModalButton, styles.deleteModalConfirmButton]}
+              style={[styles.deleteModalButton, styles.deleteModalConfirmButton, { backgroundColor: colors.error }]}
               onPress={handleDelete}
             >
-              <Icon name="trash" size={16} color="#FFFFFF" />
-              <Text style={styles.deleteModalConfirmText}>Delete</Text>
+              <Icon name="trash" size={14} color="#FFFFFF" />
+              <Text style={[styles.deleteModalConfirmText, { fontFamily: 'Orbitron-Bold', color: '#FFFFFF' }]}>Delete</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -765,81 +857,110 @@ export default function ProductsScreen() {
   const totalProducts = products.length;
   const totalStock = products.reduce((sum, p) => sum + (p.stock || 0), 0);
 
-  if (loading) {
+  // Show shimmer only on first load with no cache
+  const showShimmer = loading && !cacheLoaded;
+
+  if (showShimmer) {
     return (
-      <SafeAreaView style={styles.container}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <View style={[styles.header, { backgroundColor: '#000000' }]}>
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
           <View style={styles.headerContent}>
-            <View style={[styles.backButton, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]} />
-            <ShimmerLine width={120} height={24} borderRadius={4} />
-            <ShimmerLine width={36} height={36} borderRadius={8} />
+            <TouchableOpacity
+              style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}
+              onPress={() => router.back()}
+            >
+              <Icon name="arrow-left" size={20} color={colors.text} />
+            </TouchableOpacity>
+            <View style={styles.logo}>
+              <Icon name="box" size={20} color={colors.text} />
+              <Text style={[styles.logoText, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Products</Text>
+            </View>
+            <TouchableOpacity
+              style={[styles.refreshButton, { backgroundColor: `${colors.text}10` }]}
+              onPress={loadProducts}
+            >
+              <Icon name="rotate" size={16} color={colors.text} />
+            </TouchableOpacity>
           </View>
         </View>
-        <View style={styles.mainContent}>
+        
+        <View style={[styles.mainContent, { paddingBottom: insets.bottom + 20 }]}>
           <View style={styles.statsBar}>
-            <ShimmerStatsCard />
-            <ShimmerStatsCard />
+            <ShimmerStatsCard isDark={isDark} />
+            <ShimmerStatsCard isDark={isDark} />
           </View>
-          <ShimmerLine width="100%" height={52} borderRadius={12} style={{ marginBottom: 20 }} />
-          <ShimmerProductCard />
-          <ShimmerProductCard />
-          <ShimmerProductCard />
+          
+          <View style={[styles.addButton, { backgroundColor: colors.primary, opacity: 0.7 }]}>
+            <Icon name="plus" size={16} color="#FFFFFF" />
+            <Text style={[styles.addButtonText, { fontFamily: 'Orbitron-Bold', color: '#FFFFFF' }]}>Add New Product</Text>
+          </View>
+          
+          <View style={styles.listContent}>
+            <ShimmerProductCard isDark={isDark} />
+            <ShimmerProductCard isDark={isDark} />
+            <ShimmerProductCard isDark={isDark} />
+            <ShimmerProductCard isDark={isDark} />
+            <ShimmerProductCard isDark={isDark} />
+            <ShimmerProductCard isDark={isDark} />
+          </View>
         </View>
       </SafeAreaView>
     );
   }
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       {renderNetworkAlert()}
       {renderHeader()}
       
-      <View style={styles.mainContent}>
+      <View style={[styles.mainContent, { paddingBottom: insets.bottom + 20 }]}>
         <View style={styles.statsBar}>
-          <View style={styles.statItem}>
-            <View style={[styles.statIcon, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]}>
-              <Icon name="box" size={20} color="#C3B1E1" />
+          <View style={[styles.statItem, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.statIcon, { backgroundColor: `${colors.text}15` }]}>
+              <Icon name="box" size={20} color={colors.text} />
             </View>
             <View style={styles.statInfo}>
-              <Text style={styles.statNumber}>{totalProducts}</Text>
-              <Text style={styles.statLabel}>Total Products</Text>
+              <Text style={[styles.statNumber, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{totalProducts}</Text>
+              <Text style={[styles.statLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Total Products</Text>
             </View>
           </View>
           
-          <View style={styles.statItem}>
-            <View style={[styles.statIcon, { backgroundColor: 'rgba(16, 185, 129, 0.1)' }]}>
-              <Icon name="layer-group" size={20} color="#10b981" />
+          <View style={[styles.statItem, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.statIcon, { backgroundColor: `${colors.success}15` }]}>
+              <Icon name="layer-group" size={20} color={colors.success} />
             </View>
             <View style={styles.statInfo}>
-              <Text style={styles.statNumber}>{totalStock.toLocaleString()}</Text>
-              <Text style={styles.statLabel}>Total Stock</Text>
+              <Text style={[styles.statNumber, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{totalStock.toLocaleString()}</Text>
+              <Text style={[styles.statLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Total Stock</Text>
             </View>
           </View>
         </View>
 
         <TouchableOpacity
-          style={styles.addButton}
+          style={[styles.addButton, { backgroundColor: colors.primary }, !isDark && lightShadow]}
           onPress={openAddModal}
         >
-          <Icon name="plus" size={18} color="#000000" />
-          <Text style={styles.addButtonText}>Add New Product</Text>
+          <Icon name="plus" size={16} color={isDark ? '#000000' : '#FFFFFF'} />
+          <Text style={[styles.addButtonText, { fontFamily: 'Orbitron-Bold', color: isDark ? '#000000' : '#FFFFFF' }]}>
+            Add New Product
+          </Text>
         </TouchableOpacity>
-
+        
         {products.length === 0 ? (
-          <View style={styles.emptyState}>
-            <Icon name="box-open" size={60} color="#8E8E93" />
-            <Text style={styles.emptyStateTitle}>No Products Found</Text>
-            <Text style={styles.emptyStateText}>
+          <View style={[styles.emptyState, !isDark && lightShadow]}>
+            <Icon name="box-open" size={60} color={colors.textMuted} />
+            <Text style={[styles.emptyStateTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>No Products Found</Text>
+            <Text style={[styles.emptyStateText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
               Add your first product to get started
             </Text>
             <TouchableOpacity
-              style={styles.emptyStateButton}
+              style={[styles.emptyStateButton, { backgroundColor: colors.primary }]}
               onPress={openAddModal}
             >
-              <Icon name="plus" size={16} color="#000000" />
-              <Text style={styles.emptyStateButtonText}>Add First Product</Text>
+              <Icon name="plus" size={14} color="#FFFFFF" />
+              <Text style={[styles.emptyStateButtonText, { fontFamily: 'Orbitron-Bold', color: '#FFFFFF' }]}>Add First Product</Text>
             </TouchableOpacity>
           </View>
         ) : (
@@ -864,48 +985,45 @@ export default function ProductsScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
   },
-  // Network Alert
   networkAlert: {
-    marginHorizontal: 20,
+    marginHorizontal: 16,
     marginTop: 12,
     marginBottom: 8,
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
     overflow: 'hidden',
   },
   networkAlertContent: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   networkAlertIcon: {
     width: 32,
     height: 32,
-    borderRadius: 8,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 12,
+    marginRight: 10,
   },
   networkAlertText: {
     flex: 1,
   },
   networkAlertTitle: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
     marginBottom: 2,
   },
   networkAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 14,
   },
   networkAlertClose: {
     width: 28,
     height: 28,
-    borderRadius: 14,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginLeft: 8,
@@ -914,84 +1032,73 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    borderRadius: 10,
+    borderRadius: 7,
     paddingHorizontal: 8,
     paddingVertical: 4,
     marginTop: 8,
-    marginLeft: 20,
+    marginLeft: 16,
     gap: 4,
   },
   offlineBadgeText: {
-    color: '#ef4444',
-    fontSize: 10,
-    fontWeight: '600',
+    fontSize: 9,
+    fontWeight: '500',
   },
-  // Header Styles
   header: {
-    backgroundColor: '#000000',
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   headerContent: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
+    paddingHorizontal: 16,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   logo: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
   },
   logoText: {
-    color: '#FFFFFF',
     fontSize: 18,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   refreshButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  // Main Content
   mainContent: {
     flex: 1,
-    paddingHorizontal: 20,
-    paddingTop: 20,
+    paddingHorizontal: 16,
+    paddingTop: 16,
   },
   statsBar: {
     flexDirection: 'row',
-    gap: 12,
-    marginBottom: 20,
+    gap: 10,
+    marginBottom: 16,
   },
   statItem: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#000000',
-    borderRadius: 12,
-    padding: 15,
+    borderRadius: 7,
+    padding: 12,
     borderWidth: 1,
-    borderColor: '#24262B',
-    gap: 12,
+    gap: 10,
   },
   statIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -999,57 +1106,50 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   statNumber: {
-    color: '#FFFFFF',
     fontSize: 18,
     fontWeight: '700',
     marginBottom: 2,
   },
   statLabel: {
-    color: '#8E8E93',
-    fontSize: 12,
+    fontSize: 11,
   },
   addButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
-    backgroundColor: '#C3B1E1',
-    paddingVertical: 16,
-    borderRadius: 12,
-    marginBottom: 20,
+    gap: 8,
+    paddingVertical: 14,
+    borderRadius: 7,
+    marginBottom: 16,
   },
   addButtonText: {
-    color: '#000000',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '600',
   },
   listContent: {
+    gap: 10,
     paddingBottom: 30,
-    gap: 12,
   },
   productCard: {
-    backgroundColor: '#000000',
-    borderRadius: 12,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
-    padding: 16,
+    padding: 12,
   },
   productHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 12,
+    marginBottom: 10,
   },
   productTitleContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
     flex: 1,
   },
   productName: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
+    fontSize: 15,
+    fontWeight: '700',
     flex: 1,
   },
   productActions: {
@@ -1059,7 +1159,7 @@ const styles = StyleSheet.create({
   actionButton: {
     width: 32,
     height: 32,
-    borderRadius: 8,
+    borderRadius: 6,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -1070,13 +1170,12 @@ const styles = StyleSheet.create({
     backgroundColor: '#ef4444',
   },
   productDescription: {
-    color: '#8E8E93',
-    fontSize: 13,
-    lineHeight: 18,
-    marginBottom: 12,
+    fontSize: 12,
+    lineHeight: 16,
+    marginBottom: 10,
   },
   productDetails: {
-    gap: 8,
+    gap: 6,
   },
   detailRow: {
     flexDirection: 'row',
@@ -1085,39 +1184,34 @@ const styles = StyleSheet.create({
   detailItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
   },
   detailLabel: {
-    color: '#8E8E93',
-    fontSize: 12,
+    fontSize: 11,
   },
   detailValue: {
-    color: '#FFFFFF',
     fontSize: 12,
     fontWeight: '500',
   },
   stockValue: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   priceRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingTop: 8,
-    borderTopWidth: 1,
-    borderTopColor: '#24262B',
+    paddingTop: 6,
+    marginTop: 4,
+    borderTopWidth: 0.5,
   },
   priceLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
+    fontSize: 12,
   },
   priceValue: {
-    color: '#C3B1E1',
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: '700',
   },
-  // Empty State
   emptyState: {
     flex: 1,
     justifyContent: 'center',
@@ -1125,108 +1219,92 @@ const styles = StyleSheet.create({
     paddingVertical: 60,
   },
   emptyStateTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
-    fontWeight: '600',
-    marginTop: 20,
-    marginBottom: 8,
+    fontSize: 18,
+    fontWeight: '700',
+    marginTop: 16,
+    marginBottom: 6,
   },
   emptyStateText: {
-    color: '#8E8E93',
-    fontSize: 14,
+    fontSize: 13,
     textAlign: 'center',
-    marginBottom: 30,
+    marginBottom: 24,
     paddingHorizontal: 20,
   },
   emptyStateButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 24,
-    paddingVertical: 14,
-    borderRadius: 12,
+    gap: 8,
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 7,
   },
   emptyStateButtonText: {
-    color: '#000000',
-    fontSize: 16,
+    color: '#FFFFFF',
+    fontSize: 14,
     fontWeight: '600',
   },
-  // Full Screen Modal
   fullModalContainer: {
     flex: 1,
-    backgroundColor: '#000000',
   },
   fullModalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   fullModalCloseButton: {
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   fullModalTitle: {
-    color: '#FFFFFF',
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '700',
   },
   fullModalBody: {
     flex: 1,
   },
   fullModalContent: {
-    padding: 20,
+    padding: 16,
     paddingBottom: 40,
   },
   fullModalFooter: {
     flexDirection: 'row',
-    gap: 12,
-    padding: 20,
+    gap: 10,
+    padding: 16,
     borderTopWidth: 1,
-    borderTopColor: '#24262B',
   },
   fullModalButton: {
     flex: 1,
-    paddingVertical: 16,
-    borderRadius: 12,
+    paddingVertical: 14,
+    borderRadius: 7,
     alignItems: 'center',
     justifyContent: 'center',
   },
   cancelFullButton: {
-    backgroundColor: 'rgba(142, 142, 147, 0.1)',
     borderWidth: 1,
-    borderColor: '#24262B',
   },
-  submitFullButton: {
-    backgroundColor: '#C3B1E1',
-  },
+  submitFullButton: {},
   cancelFullButtonText: {
-    color: '#8E8E93',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '600',
   },
   submitFullButtonText: {
-    color: '#000000',
-    fontSize: 16,
+    color: '#FFFFFF',
+    fontSize: 14,
     fontWeight: '700',
   },
-  // Form Styles
   formGroup: {
-    marginBottom: 24,
+    marginBottom: 20,
   },
   formLabel: {
-    color: '#FFFFFF',
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: '500',
-    marginBottom: 8,
+    marginBottom: 6,
   },
   requiredStar: {
     color: '#ef4444',
@@ -1234,111 +1312,95 @@ const styles = StyleSheet.create({
   inputContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#000000',
-    borderRadius: 12,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
-    paddingHorizontal: 16,
+    paddingHorizontal: 12,
   },
   textareaContainer: {
     alignItems: 'flex-start',
-    minHeight: 100,
+    minHeight: 90,
   },
   inputIcon: {
-    marginRight: 12,
-    marginTop: 3,
+    marginRight: 10,
+    marginTop: 2,
   },
   input: {
     flex: 1,
-    color: '#FFFFFF',
-    fontSize: 16,
-    paddingVertical: 16,
+    fontSize: 14,
+    paddingVertical: 12,
   },
   textarea: {
     minHeight: 80,
     textAlignVertical: 'top',
-    paddingTop: 16,
+    paddingTop: 12,
   },
-  // Delete Modal
   deleteModalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.9)',
+    backgroundColor: 'rgba(0, 0, 0, 0.8)',
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 20,
   },
   deleteModalContent: {
-    backgroundColor: '#000000',
-    borderRadius: 20,
-    padding: 24,
+    borderRadius: 12,
+    padding: 20,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#24262B',
     width: '100%',
-    maxWidth: 340,
+    maxWidth: 320,
   },
   deleteModalIconContainer: {
-    marginBottom: 20,
+    marginBottom: 16,
   },
   deleteModalIcon: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
+    width: 70,
+    height: 70,
+    borderRadius: 35,
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 2,
-    borderColor: '#ef4444',
   },
   deleteModalTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: '700',
-    marginBottom: 12,
+    marginBottom: 10,
     textAlign: 'center',
   },
   deleteModalMessage: {
-    color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 14,
     textAlign: 'center',
-    marginBottom: 8,
+    marginBottom: 6,
   },
   deleteModalWarning: {
-    color: '#8E8E93',
-    fontSize: 13,
+    fontSize: 12,
     textAlign: 'center',
-    marginBottom: 24,
+    marginBottom: 20,
   },
   deleteModalButtons: {
     flexDirection: 'row',
-    gap: 12,
+    gap: 10,
     width: '100%',
   },
   deleteModalButton: {
     flex: 1,
-    paddingVertical: 14,
-    borderRadius: 10,
+    paddingVertical: 12,
+    borderRadius: 7,
     alignItems: 'center',
     justifyContent: 'center',
     flexDirection: 'row',
-    gap: 8,
+    gap: 6,
   },
   deleteModalCancelButton: {
-    backgroundColor: 'rgba(142, 142, 147, 0.1)',
     borderWidth: 1,
-    borderColor: '#24262B',
   },
-  deleteModalConfirmButton: {
-    backgroundColor: '#ef4444',
-  },
+  deleteModalConfirmButton: {},
   deleteModalCancelText: {
-    color: '#8E8E93',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '600',
   },
   deleteModalConfirmText: {
     color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '600',
   },
 });

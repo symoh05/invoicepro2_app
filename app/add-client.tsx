@@ -14,10 +14,12 @@ import {
   Platform,
   Animated,
   Modal,
+  ActivityIndicator,
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import Icon from 'react-native-vector-icons/FontAwesome6';
 import NetInfo from '@react-native-community/netinfo';
+import { useTheme } from './contexts/ThemeContext';
 
 // Supabase configuration
 const SUPABASE_URL = 'https://balpwwwsmekiwtznuqnd.supabase.co';
@@ -42,7 +44,7 @@ interface AlertMessage {
 }
 
 // Shimmer Components
-const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number | string; height: number; style?: any; borderRadius?: number }) => {
+const ShimmerLine = ({ width, height, style, borderRadius = 8, colors }: { width: number | string; height: number; style?: any; borderRadius?: number; colors: any }) => {
   const shimmerAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
@@ -68,12 +70,12 @@ const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number
   });
 
   return (
-    <View style={[{ width, height, backgroundColor: '#1a1c21', borderRadius, overflow: 'hidden' }, style]}>
+    <View style={[{ width, height, backgroundColor: colors.cardSecondary, borderRadius, overflow: 'hidden' }, style]}>
       <Animated.View
         style={{
           width: '100%',
           height: '100%',
-          backgroundColor: 'rgba(255, 255, 255, 0.08)',
+          backgroundColor: colors.isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.05)',
           transform: [{ translateX }],
         }}
       />
@@ -85,6 +87,7 @@ export default function AddClientScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
   const isSmallScreen = width < 375;
+  const { colors, isDark } = useTheme();
   
   const [formData, setFormData] = useState<ClientFormData>({
     name: '',
@@ -269,31 +272,17 @@ export default function AddClientScreen() {
     
     try {
       const clientData = {
-        quotation_number: `CLIENT-${Date.now().toString().slice(-6)}`,
-        client_name: formData.name.trim(),
-        client_email: formData.email.trim() || null,
-        client_phone: formData.phone.trim() || null,
-        client_company: formData.company.trim() || null,
-        client_address: formData.address.trim() || null,
-        issue_date: new Date().toISOString().split('T')[0],
-        valid_until: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-        items: [{
-          description: 'Client Registration',
-          quantity: 1,
-          price: 0,
-          total: 0,
-        }],
-        subtotal: 0,
-        discount: 0,
-        total: 0,
+        name: formData.name.trim(),
+        email: formData.email.trim() || null,
+        phone: formData.phone.trim() || null,
+        company: formData.company.trim() || null,
+        address: formData.address.trim() || null,
         notes: formData.notes.trim() || null,
-        terms: ['This is a client registration record'],
-        status: 'draft',
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
 
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/quotations`, {
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/clients`, {
         method: 'POST',
         headers: {
           'apikey': SUPABASE_KEY,
@@ -318,12 +307,7 @@ export default function AddClientScreen() {
       } else {
         const errorData = await response.json();
         console.error('API Error:', errorData);
-        
-        if (errorData.message?.includes('quotation_number')) {
-          showAlert('error', 'Duplicate Entry', 'A client with similar details already exists. Please check the clients list.');
-        } else {
-          showAlert('error', 'Server Error', errorData.message || 'Failed to save client. Please try again.');
-        }
+        showAlert('error', 'Server Error', errorData.message || 'Failed to save client. Please try again.');
         setIsSubmitting(false);
       }
     } catch (error: any) {
@@ -345,9 +329,9 @@ export default function AddClientScreen() {
     if (!showNetworkAlert) return null;
 
     const isError = networkAlertType === 'error';
-    const backgroundColor = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    const borderColor = isError ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
-    const iconColor = isError ? '#ef4444' : '#10b981';
+    const backgroundColor = isError ? `${colors.error}20` : `${colors.success}20`;
+    const borderColor = isError ? `${colors.error}40` : `${colors.success}40`;
+    const iconColor = isError ? colors.error : colors.success;
     const iconName = isError ? 'wifi-slash' : 'wifi';
     const title = isError ? 'No Network Connection' : 'Connection Restored';
     const message = isError ? 'Check your internet connection' : 'Back online. Ready to add client.';
@@ -374,10 +358,10 @@ export default function AddClientScreen() {
             <Icon name={iconName} size={16} color={iconColor} />
           </View>
           <View style={styles.networkAlertText}>
-            <Text style={[styles.networkAlertTitle, { color: iconColor }]}>
+            <Text style={[styles.networkAlertTitle, { color: iconColor, fontFamily: 'Orbitron-Bold' }]}>
               {title}
             </Text>
-            <Text style={styles.networkAlertMessage}>
+            <Text style={[styles.networkAlertMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
               {message}
             </Text>
           </View>
@@ -397,30 +381,30 @@ export default function AddClientScreen() {
       switch (alert.type) {
         case 'success':
           return {
-            backgroundColor: 'rgba(16, 185, 129, 0.15)',
-            borderColor: 'rgba(16, 185, 129, 0.3)',
-            iconColor: '#10b981',
+            backgroundColor: `${colors.success}20`,
+            borderColor: `${colors.success}40`,
+            iconColor: colors.success,
             iconName: 'circle-check',
           };
         case 'error':
           return {
-              backgroundColor: 'rgba(239, 68, 68, 0.15)',
-            borderColor: 'rgba(239, 68, 68, 0.3)',
-            iconColor: '#ef4444',
+            backgroundColor: `${colors.error}20`,
+            borderColor: `${colors.error}40`,
+            iconColor: colors.error,
             iconName: 'circle-exclamation',
           };
         case 'warning':
           return {
-            backgroundColor: 'rgba(245, 159, 11, 0.15)',
-            borderColor: 'rgba(245, 158, 11, 0.3)',
-            iconColor: '#f59e0b',
+            backgroundColor: `${colors.warning}20`,
+            borderColor: `${colors.warning}40`,
+            iconColor: colors.warning,
             iconName: 'triangle-exclamation',
           };
         case 'info':
           return {
-            backgroundColor: 'rgba(59, 130, 246, 0.15)',
-            borderColor: 'rgba(59, 130, 246, 0.3)',
-            iconColor: '#3b82f6',
+            backgroundColor: `${colors.info}20`,
+            borderColor: `${colors.info}40`,
+            iconColor: colors.info,
             iconName: 'circle-info',
           };
       }
@@ -437,10 +421,10 @@ export default function AddClientScreen() {
           <Icon name={stylesConfig.iconName as any} size={16} color={stylesConfig.iconColor} />
         </View>
         <View style={styles.customAlertText}>
-          <Text style={[styles.customAlertTitle, { color: stylesConfig.iconColor }]}>
+          <Text style={[styles.customAlertTitle, { color: stylesConfig.iconColor, fontFamily: 'Orbitron-Bold' }]}>
             {alert.title}
           </Text>
-          <Text style={styles.customAlertMessage}>
+          <Text style={[styles.customAlertMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
             {alert.message}
           </Text>
         </View>
@@ -463,21 +447,21 @@ export default function AddClientScreen() {
       switch (confirmConfig.type) {
         case 'success':
           return {
-            iconColor: '#10b981',
-            iconName: 'circle-check',
-            primaryButtonColor: '#10b981',
+            iconColor: colors.success,
+            iconName: 'check-circle',
+            primaryButtonColor: colors.success,
           };
         case 'error':
           return {
-            iconColor: '#ef4444',
-            iconName: 'circle-exclamation',
-            primaryButtonColor: '#ef4444',
+            iconColor: colors.error,
+            iconName: 'exclamation-circle',
+            primaryButtonColor: colors.error,
           };
         case 'warning':
           return {
-            iconColor: '#f59e0b',
+            iconColor: colors.warning,
             iconName: 'triangle-exclamation',
-            primaryButtonColor: '#f59e0b',
+            primaryButtonColor: colors.warning,
           };
       }
     };
@@ -497,31 +481,31 @@ export default function AddClientScreen() {
           onPress={() => setShowConfirmModal(false)}
         >
           <TouchableOpacity 
-            style={styles.modalContent}
+            style={[styles.modalContent, { backgroundColor: colors.card, borderColor: colors.border }]}
             activeOpacity={1}
             onPress={(e) => e.stopPropagation()}
           >
-            <View style={styles.modalHeader}>
+            <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
               <View style={[styles.modalIcon, { backgroundColor: `${modalStyles.iconColor}20` }]}>
-                <Icon name={modalStyles.iconName as any} size={28} color={modalStyles.iconColor} />
+                <Icon name={modalStyles.iconName as any} size={32} color={modalStyles.iconColor} />
               </View>
-              <Text style={styles.modalTitle}>{confirmConfig.title}</Text>
+              <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{confirmConfig.title}</Text>
             </View>
             
-            <View style={styles.modalBody}>
-              <Text style={styles.modalMessage}>{confirmConfig.message}</Text>
+            <View style={[styles.modalBody, { borderBottomColor: colors.border }]}>
+              <Text style={[styles.modalMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{confirmConfig.message}</Text>
             </View>
             
             <View style={styles.modalActions}>
               {confirmConfig.onCancel && (
                 <TouchableOpacity
-                  style={[styles.modalButton, styles.modalCancelButton]}
+                  style={[styles.modalButton, styles.modalCancelButton, { backgroundColor: colors.cardSecondary, borderColor: colors.border }]}
                   onPress={() => {
                     confirmConfig.onCancel?.();
                     setShowConfirmModal(false);
                   }}
                 >
-                  <Text style={styles.modalCancelText}>Cancel</Text>
+                  <Text style={[styles.modalCancelText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
                 </TouchableOpacity>
               )}
               
@@ -532,7 +516,7 @@ export default function AddClientScreen() {
                   setShowConfirmModal(false);
                 }}
               >
-                <Text style={styles.modalConfirmText}>OK</Text>
+                <Text style={[styles.modalConfirmText, { fontFamily: 'Orbitron-Bold' }]}>OK</Text>
               </TouchableOpacity>
             </View>
           </TouchableOpacity>
@@ -542,41 +526,35 @@ export default function AddClientScreen() {
   };
 
   const renderHeader = () => (
-    <View style={[styles.header, isSmallScreen && styles.headerSmall]}>
-      <View style={[styles.headerContent, isSmallScreen && styles.headerContentSmall]}>
-        <View style={styles.headerTitleContainer}>
-          <TouchableOpacity 
-            style={styles.backButton}
-            onPress={() => {
-              if (formData.name || formData.email || formData.phone) {
-                showConfirm(
-                  'Discard Changes?',
-                  'You have unsaved changes. Are you sure you want to leave?',
-                  'warning',
-                  () => router.back(),
-                  () => {}
-                );
-              } else {
-                router.back();
-              }
-            }}
-          >
-            <Icon name="chevron-left" size={20} color="#C3B1E1" />
-          </TouchableOpacity>
-          <View style={styles.headerTitleWrapper}>
-            <Icon name="user-plus" size={20} color="#C3B1E1" style={styles.headerIcon} />
-            <Text style={[styles.headerTitle, isSmallScreen && styles.headerTitleSmall]}>
-              Add New Client
-            </Text>
-          </View>
-          {!isConnected && (
-            <View style={styles.offlineBadge}>
-              <Icon name="wifi-slash" size={10} color="#ef4444" />
-              <Text style={styles.offlineBadgeText}>Offline</Text>
-            </View>
-          )}
-        </View>
+    <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+      <View style={styles.headerContent}>
+        <TouchableOpacity
+          style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}
+          onPress={() => {
+            if (formData.name || formData.email || formData.phone) {
+              showConfirm(
+                'Discard Changes?',
+                'You have unsaved changes. Are you sure you want to leave?',
+                'warning',
+                () => router.back(),
+                () => {}
+              );
+            } else {
+              router.back();
+            }
+          }}
+        >
+          <Icon name="arrow-left" size={16} color={colors.text} />
+        </TouchableOpacity>
+        <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Add New Client</Text>
+        <View style={{ width: 32 }} />
       </View>
+      {!isConnected && (
+        <View style={[styles.offlineBadge, { backgroundColor: `${colors.error}20` }]}>
+          <Icon name="wifi-slash" size={10} color={colors.error} />
+          <Text style={[styles.offlineBadgeText, { color: colors.error, fontFamily: 'Orbitron-Regular' }]}>Offline Mode</Text>
+        </View>
+      )}
     </View>
   );
 
@@ -591,25 +569,25 @@ export default function AddClientScreen() {
   ) => (
     <View style={styles.formGroup}>
       <View style={styles.labelContainer}>
-        <Text style={styles.label}>
+        <Text style={[styles.label, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>
           {label}
           {required && <Text style={styles.requiredStar}> *</Text>}
         </Text>
         {errors[field] && (
           <View style={styles.errorContainer}>
-            <Icon name="exclamation-circle" size={12} color="#ef4444" />
-            <Text style={styles.errorText}>{errors[field]}</Text>
+            <Icon name="exclamation-circle" size={12} color={colors.error} />
+            <Text style={[styles.errorText, { color: colors.error, fontFamily: 'Orbitron-Regular' }]}>{errors[field]}</Text>
           </View>
         )}
       </View>
-      <View style={[styles.inputContainer, errors[field] && styles.inputError]}>
-        <Icon name={icon as any} size={16} color={errors[field] ? "#ef4444" : "#C3B1E1"} style={styles.inputIcon} />
+      <View style={[styles.inputContainer, { backgroundColor: colors.card, borderColor: colors.border }, errors[field] && styles.inputError]}>
+        <Icon name={icon as any} size={16} color={errors[field] ? colors.error : colors.primary} style={styles.inputIcon} />
         <TextInput
-          style={[styles.input, multiline && styles.textarea]}
+          style={[styles.input, multiline && styles.textarea, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
           value={formData[field]}
           onChangeText={(value) => handleInputChange(field, value)}
           placeholder={placeholder}
-          placeholderTextColor="#8E8E93"
+          placeholderTextColor={colors.textMuted}
           multiline={multiline}
           numberOfLines={multiline ? 4 : 1}
           keyboardType={keyboardType}
@@ -617,15 +595,15 @@ export default function AddClientScreen() {
           maxLength={multiline ? 500 : undefined}
         />
         {multiline && (
-          <Text style={styles.charCount}>
+          <Text style={[styles.charCount, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
             {formData[field]?.length || 0}/500
           </Text>
         )}
       </View>
       {errors[field] && (
-        <View style={styles.errorHint}>
-          <Icon name="lightbulb" size={12} color="#f59e0b" />
-          <Text style={styles.errorHintText}>
+        <View style={[styles.errorHint, { backgroundColor: `${colors.warning}20` }]}>
+          <Icon name="lightbulb" size={12} color={colors.warning} />
+          <Text style={[styles.errorHintText, { color: colors.warning, fontFamily: 'Orbitron-Regular' }]}>
             {field === 'name' ? 'Enter client\'s full name' :
              field === 'email' ? 'Format: name@example.com' :
              field === 'phone' ? 'Format: 0722 222257' :
@@ -636,9 +614,37 @@ export default function AddClientScreen() {
     </View>
   );
 
+  if (loading && isSubmitting) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <View style={styles.headerContent}>
+            <View style={[styles.backButton, { backgroundColor: `${colors.text}10` }]} />
+            <ShimmerLine width={150} height={20} borderRadius={4} colors={colors} />
+            <View style={{ width: 32 }} />
+          </View>
+        </View>
+        <View style={styles.scrollContent}>
+          <View style={styles.formContainer}>
+            {[1, 2, 3, 4, 5, 6].map((i) => (
+              <View key={i} style={styles.formGroup}>
+                <ShimmerLine width={100} height={12} borderRadius={4} colors={colors} style={{ marginBottom: 8 }} />
+                <ShimmerLine width="100%" height={48} borderRadius={8} colors={colors} />
+              </View>
+            ))}
+          </View>
+          <View style={styles.actionsContainer}>
+            <ShimmerLine width="100%" height={48} borderRadius={8} colors={colors} />
+          </View>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       
       {/* Network Alert */}
       {renderNetworkAlert()}
@@ -659,33 +665,13 @@ export default function AddClientScreen() {
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.scrollContent}
         >
-          {/* Form Introduction */}
-          <View style={styles.introSection}>
-            <View style={styles.introIconContainer}>
-              <Icon name="address-card" size={40} color="#C3B1E1" />
-            </View>
-            <Text style={styles.introTitle}>Add New Client</Text>
-            <Text style={styles.introText}>
-              Fill in the client details below. Clients will automatically appear in your clients list.
-            </Text>
-            
-            {!isConnected && (
-              <View style={styles.offlineWarning}>
-                <Icon name="triangle-exclamation" size={16} color="#f59e0b" />
-                <Text style={styles.offlineWarningText}>
-                  You are offline. Client will be saved locally and synced when connection is restored.
-                </Text>
-              </View>
-            )}
-          </View>
-
           {/* Form Fields */}
           <View style={styles.formContainer}>
             {renderFormField(
               'Full Name',
               'name',
               'user',
-              'Enter client full name (required)',
+              'Enter client full name',
               true
             )}
             
@@ -693,7 +679,7 @@ export default function AddClientScreen() {
               'Email Address',
               'email',
               'envelope',
-              'client@example.com (optional)',
+              'client@example.com',
               false,
               false,
               'email-address'
@@ -703,7 +689,7 @@ export default function AddClientScreen() {
               'Phone Number',
               'phone',
               'phone',
-              '0722 222257 (optional)',
+              '0722 222257',
               false,
               false,
               'phone-pad'
@@ -713,7 +699,7 @@ export default function AddClientScreen() {
               'Company Name',
               'company',
               'building',
-              'Company name (optional)',
+              'Company name',
               false
             )}
             
@@ -721,7 +707,7 @@ export default function AddClientScreen() {
               'Address',
               'address',
               'location-dot',
-              'Street, City, Postal Code (optional)',
+              'Street, City, Postal Code',
               false,
               true
             )}
@@ -730,7 +716,7 @@ export default function AddClientScreen() {
               'Notes',
               'notes',
               'sticky-note',
-              'Additional notes about this client (optional)',
+              'Additional notes about this client',
               false,
               true
             )}
@@ -741,6 +727,7 @@ export default function AddClientScreen() {
             <TouchableOpacity
               style={[
                 styles.submitButton, 
+                { backgroundColor: isDark ? '#FFFFFF' : '#1F2937' },
                 (!isConnected || loading) && styles.submitButtonDisabled
               ]}
               onPress={handleSubmit}
@@ -748,14 +735,14 @@ export default function AddClientScreen() {
             >
               {loading ? (
                 <View style={styles.loadingContainer}>
-                  <ActivityIndicator size="small" color="#000000" />
-                  <Text style={styles.loadingText}>Adding Client...</Text>
+                  <ActivityIndicator size="small" color={isDark ? '#1F2937' : '#FFFFFF'} />
+                  <Text style={[styles.loadingText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Medium' }]}>Adding Client...</Text>
                 </View>
               ) : (
                 <>
-                  <Icon name="user-check" size={18} color="#000000" style={styles.buttonIcon} />
-                  <Text style={styles.submitButtonText}>
-                    {!isConnected ? 'Save Locally' : 'Add Client'}
+                  <Icon name="user-plus" size={16} color={isDark ? '#1F2937' : '#FFFFFF'} style={styles.buttonIcon} />
+                  <Text style={[styles.submitButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Bold' }]}>
+                    Add Client
                   </Text>
                 </>
               )}
@@ -778,22 +765,8 @@ export default function AddClientScreen() {
               }}
               disabled={loading}
             >
-              <Text style={styles.cancelButtonText}>Cancel</Text>
+              <Text style={[styles.cancelButtonText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
             </TouchableOpacity>
-          </View>
-
-          {/* Status Indicators */}
-          <View style={styles.statusContainer}>
-            <View style={styles.statusItem}>
-              <Icon name="shield-check" size={14} color="#10b981" />
-              <Text style={styles.statusText}>Secure connection</Text>
-            </View>
-            <View style={styles.statusItem}>
-              <Icon name="sync" size={14} color="#3b82f6" />
-              <Text style={styles.statusText}>
-                {isConnected ? 'Online - Real-time sync' : 'Offline - Local save only'}
-              </Text>
-            </View>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -807,80 +780,95 @@ export default function AddClientScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
   },
   keyboardAvoid: {
     flex: 1,
   },
   scrollContent: {
     paddingBottom: 40,
+    paddingTop: 16,
+    paddingHorizontal: 16,
   },
   // Network Alert Styles
   networkAlert: {
-    marginHorizontal: 20,
+    marginHorizontal: 16,
     marginTop: 12,
     marginBottom: 8,
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
     overflow: 'hidden',
   },
   networkAlertContent: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   networkAlertIcon: {
     width: 32,
     height: 32,
-    borderRadius: 8,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 12,
+    marginRight: 10,
   },
   networkAlertText: {
     flex: 1,
   },
   networkAlertTitle: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
     marginBottom: 2,
   },
   networkAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 14,
   },
   networkAlertClose: {
     width: 28,
     height: 28,
-    borderRadius: 14,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginLeft: 8,
+  },
+  offlineBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    marginTop: 8,
+    marginLeft: 16,
+    gap: 4,
+  },
+  offlineBadgeText: {
+    fontSize: 9,
+    fontWeight: '500',
   },
   // Custom Alerts
   alertsContainer: {
     position: 'absolute',
     top: 100,
-    left: 20,
-    right: 20,
+    left: 16,
+    right: 16,
     zIndex: 1000,
     gap: 8,
   },
   customAlert: {
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    gap: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 10,
   },
   customAlertIcon: {
     width: 32,
     height: 32,
-    borderRadius: 8,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -888,14 +876,13 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   customAlertTitle: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
     marginBottom: 2,
   },
   customAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 14,
   },
   customAlertClose: {
     width: 24,
@@ -903,21 +890,6 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  offlineBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginLeft: 8,
-    gap: 4,
-  },
-  offlineBadgeText: {
-    color: '#ef4444',
-    fontSize: 10,
-    fontWeight: '600',
   },
   // Modal Styles
   modalOverlay: {
@@ -928,19 +900,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
   },
   modalContent: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
+    borderRadius: 12,
     width: '100%',
-    maxWidth: 400,
+    maxWidth: 340,
     borderWidth: 1,
-    borderColor: '#24262B',
     overflow: 'hidden',
   },
   modalHeader: {
     alignItems: 'center',
-    padding: 24,
+    padding: 20,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   modalIcon: {
     width: 64,
@@ -951,149 +920,71 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   modalTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: '700',
     textAlign: 'center',
   },
   modalBody: {
-    padding: 24,
+    padding: 20,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   modalMessage: {
-    color: '#8E8E93',
-    fontSize: 16,
+    fontSize: 14,
     textAlign: 'center',
-    lineHeight: 22,
+    lineHeight: 20,
   },
   modalActions: {
     flexDirection: 'row',
-    padding: 20,
-    gap: 12,
+    padding: 16,
+    gap: 10,
   },
   modalButton: {
     flex: 1,
-    paddingVertical: 16,
-    borderRadius: 10,
+    paddingVertical: 12,
+    borderRadius: 7,
     alignItems: 'center',
     justifyContent: 'center',
   },
   modalCancelButton: {
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
     borderWidth: 1,
-    borderColor: '#24262B',
   },
   modalCancelText: {
-    color: '#8E8E93',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '600',
   },
   modalConfirmText: {
     color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
+    fontSize: 14,
+    fontWeight: '700',
   },
   // Header Styles
   header: {
-    backgroundColor: '#000000',
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  headerSmall: {
-    paddingVertical: 10,
   },
   headerContent: {
-    paddingHorizontal: 20,
-  },
-  headerContentSmall: {
-    paddingHorizontal: 15,
-  },
-  headerTitleContainer: {
     flexDirection: 'row',
+    justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 12,
+    paddingHorizontal: 16,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
-  },
-  headerTitleWrapper: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    flex: 1,
-  },
-  headerIcon: {
-    opacity: 0.8,
   },
   headerTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: '700',
-  },
-  headerTitleSmall: {
-    fontSize: 20,
-  },
-  // Introduction Section
-  introSection: {
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 30,
-    gap: 12,
-  },
-  introIconContainer: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  introTitle: {
-    color: '#FFFFFF',
-    fontSize: 24,
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  introText: {
-    color: '#8E8E93',
-    fontSize: 14,
-    textAlign: 'center',
-    lineHeight: 20,
-    marginTop: 4,
-  },
-  offlineWarning: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(245, 158, 11, 0.1)',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 8,
-    marginTop: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.2)',
-  },
-  offlineWarningText: {
-    color: '#f59e0b',
-    fontSize: 12,
-    flex: 1,
-    lineHeight: 16,
   },
   // Form Container
   formContainer: {
-    paddingHorizontal: 20,
-    gap: 24,
+    gap: 20,
   },
   formGroup: {
-    gap: 8,
+    gap: 6,
   },
   labelContainer: {
     flexDirection: 'row',
@@ -1101,8 +992,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   label: {
-    color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '500',
   },
   requiredStar: {
@@ -1114,35 +1004,30 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   errorText: {
-    color: '#ef4444',
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '500',
   },
   inputContainer: {
-    backgroundColor: '#000000',
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
     paddingHorizontal: 12,
-    minHeight: 48,
+    minHeight: 46,
     position: 'relative',
   },
   inputError: {
     borderColor: '#ef4444',
-    backgroundColor: 'rgba(239, 68, 68, 0.05)',
   },
   inputIcon: {
     position: 'absolute',
     left: 12,
-    top: 16,
+    top: 14,
     zIndex: 1,
   },
   input: {
     flex: 1,
-    color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 14,
     paddingVertical: 12,
-    minHeight: 48,
+    minHeight: 46,
     paddingLeft: 36,
   },
   textarea: {
@@ -1155,88 +1040,60 @@ const styles = StyleSheet.create({
     position: 'absolute',
     right: 8,
     bottom: 8,
-    color: '#8E8E93',
-    fontSize: 11,
+    fontSize: 10,
   },
   errorHint: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: 'rgba(245, 158, 11, 0.1)',
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 6,
     borderRadius: 6,
     marginTop: 4,
   },
   errorHintText: {
-    color: '#f59e0b',
-    fontSize: 11,
+    fontSize: 10,
     flex: 1,
   },
   // Actions Container
   actionsContainer: {
-    paddingHorizontal: 20,
     marginTop: 30,
-    gap: 12,
+    gap: 10,
   },
   submitButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 24,
-    paddingVertical: 18,
-    borderRadius: 12,
-    gap: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    borderRadius: 7,
+    gap: 8,
   },
   submitButtonDisabled: {
-    opacity: 0.7,
+    opacity: 0.6,
   },
   loadingContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
   },
   loadingText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '600',
+    fontSize: 14,
+    fontWeight: '500',
   },
   buttonIcon: {
     opacity: 0.9,
   },
   submitButtonText: {
-    color: '#000000',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '700',
   },
   cancelButton: {
     alignItems: 'center',
-    paddingVertical: 16,
+    paddingVertical: 12,
   },
   cancelButtonText: {
-    color: '#8E8E93',
-    fontSize: 16,
+    fontSize: 14,
     fontWeight: '500',
-  },
-  // Status Container
-  statusContainer: {
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
-    marginHorizontal: 20,
-    marginTop: 30,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#24262B',
-    padding: 16,
-    gap: 8,
-  },
-  statusItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  statusText: {
-    color: '#8E8E93',
-    fontSize: 12,
   },
 });

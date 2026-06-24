@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -10,15 +10,78 @@ import {
   StatusBar,
   useWindowDimensions,
   Animated,
+  Image,
+  Platform,
 } from 'react-native';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/FontAwesome6';
 import BottomNav from './components/BottomNav';
 import NetInfo from '@react-native-community/netinfo';
+import { useTheme } from './contexts/ThemeContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+// Cache keys
+const CACHE_KEYS = {
+  MORE_STATS: '@cache:more_stats',
+};
+
+// Light theme shadow
+const lightShadow = {
+  ...Platform.select({
+    ios: {
+      shadowColor: '#000000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.08,
+      shadowRadius: 4,
+    },
+    android: {
+      elevation: 2,
+    },
+  }),
+};
+
+// Shimmer Wave Component
+const ShimmerWave = ({ width, height, style, isDark }: { width: number | string; height: number; style?: any; isDark: boolean }) => {
+  const shimmerAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.loop(
+      Animated.timing(shimmerAnim, {
+        toValue: 1,
+        duration: 1200,
+        useNativeDriver: true,
+      })
+    ).start();
+  }, []);
+
+  const translateX = shimmerAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-200, 200],
+  });
+
+  const shimmerColor = isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.08)';
+  const baseColor = isDark ? '#1a1c21' : '#E5E5E5';
+
+  return (
+    <View style={[{ width, height, backgroundColor: baseColor, borderRadius: 7, overflow: 'hidden' }, style]}>
+      <Animated.View
+        style={{
+          width: '100%',
+          height: '100%',
+          backgroundColor: shimmerColor,
+          transform: [{ translateX }],
+        }}
+      />
+    </View>
+  );
+};
 
 export default function MoreScreen() {
   const { width } = useWindowDimensions();
   const isSmallScreen = width < 375;
+  const insets = useSafeAreaInsets();
+  const { colors, isDark } = useTheme();
   
   const [isConnected, setIsConnected] = useState<boolean>(true);
   const [stats, setStats] = useState({
@@ -36,68 +99,110 @@ export default function MoreScreen() {
   const SUPABASE_URL = 'https://balpwwwsmekiwtznuqnd.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_MXWTSjd8S8no2SgVip5RPw_DNhJsk6e';
 
+  // App version
+  const appVersion = '2.4.0';
+  const buildNumber = '2026.06.04';
+
+  // GLOBAL CACHE - persists across component remounts
+  let cachedStats = {
+    totalInvoices: 0,
+    totalQuotations: 0,
+    totalProducts: 0,
+    totalClients: 0,
+  };
+  let cacheLoaded = false;
+  let isFetching = false;
+  let lastFetchTime = 0;
+  const FETCH_DEBOUNCE_MS = 10000; // 10 seconds
+
+  // Load stats from cache
+  const loadFromCache = async () => {
+    try {
+      const cached = await AsyncStorage.getItem(CACHE_KEYS.MORE_STATS);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        cachedStats = parsed;
+        setStats(parsed);
+        cacheLoaded = true;
+        setLoading(false);
+        console.log('✅ Loaded stats from cache');
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('Error loading stats from cache:', error);
+      return false;
+    }
+  };
+
+  // Save stats to cache
+  const saveToCache = async (statsData: typeof stats) => {
+    try {
+      await AsyncStorage.setItem(CACHE_KEYS.MORE_STATS, JSON.stringify(statsData));
+      cachedStats = statsData;
+      setStats(statsData);
+      console.log('💾 Saved stats to cache');
+    } catch (error) {
+      console.error('Error saving stats to cache:', error);
+    }
+  };
+
   // Fetch counts from Supabase
   const fetchCounts = async () => {
+    if (isFetching) return;
+    
+    const now = Date.now();
+    if (now - lastFetchTime < FETCH_DEBOUNCE_MS && cacheLoaded) {
+      console.log('⏳ Skipping fetch - too soon (debounced)');
+      return;
+    }
+    
     const networkState = await NetInfo.fetch();
     if (!networkState.isConnected) {
       showNetworkMessage('error');
-      setLoading(false);
+      if (!cacheLoaded) setLoading(false);
       return;
     }
     
     try {
-      setLoading(true);
+      isFetching = true;
+      lastFetchTime = now;
+      console.log('🌐 Fetching stats from Supabase...');
       
-      // Fetch invoices count
       const invoicesResponse = await fetch(`${SUPABASE_URL}/rest/v1/invoices?select=id`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-        },
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
       });
       
+      let invoicesCount = 0;
       if (invoicesResponse.ok) {
         const invoicesData = await invoicesResponse.json();
-        setStats(prev => ({ ...prev, totalInvoices: invoicesData.length || 0 }));
+        invoicesCount = invoicesData.length || 0;
       }
       
-      // Fetch quotations count
       const quotesResponse = await fetch(`${SUPABASE_URL}/rest/v1/quotations?select=id`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-        },
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
       });
       
+      let quotesCount = 0;
       if (quotesResponse.ok) {
         const quotesData = await quotesResponse.json();
-        setStats(prev => ({ ...prev, totalQuotations: quotesData.length || 0 }));
+        quotesCount = quotesData.length || 0;
       }
 
-      // Fetch products count
       const productsResponse = await fetch(`${SUPABASE_URL}/rest/v1/products?select=id`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-        },
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
       });
       
+      let productsCount = 0;
       if (productsResponse.ok) {
         const productsData = await productsResponse.json();
-        setStats(prev => ({ ...prev, totalProducts: productsData.length || 0 }));
+        productsCount = productsData.length || 0;
       }
 
-      // Fetch clients count (from unique client names in invoices and quotations)
+      // Get unique clients from both invoices and quotations
       const allClients = new Set();
-      
       const allInvoices = await fetch(`${SUPABASE_URL}/rest/v1/invoices?select=client_name`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-        },
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
       });
       if (allInvoices.ok) {
         const invoices = await allInvoices.json();
@@ -105,45 +210,61 @@ export default function MoreScreen() {
       }
       
       const allQuotes = await fetch(`${SUPABASE_URL}/rest/v1/quotations?select=client_name`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-        },
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` },
       });
       if (allQuotes.ok) {
         const quotes = await allQuotes.json();
         quotes.forEach((quote: any) => allClients.add(quote.client_name));
       }
       
-      setStats(prev => ({ ...prev, totalClients: allClients.size }));
+      const newStats = {
+        totalInvoices: invoicesCount,
+        totalQuotations: quotesCount,
+        totalProducts: productsCount,
+        totalClients: allClients.size,
+      };
+      
+      await saveToCache(newStats);
+      cacheLoaded = true;
+      console.log('✅ Stats fetched and cached');
     } catch (error) {
       console.error('Error fetching counts:', error);
-      if (!isConnected) {
-        showNetworkMessage('error');
-      } else {
-        Alert.alert('Error', 'Failed to load data. Please check your connection.');
+      if (!cacheLoaded) {
+        if (!isConnected) showNetworkMessage('error');
+        else Alert.alert('Error', 'Failed to load data. Please check your connection.');
       }
     } finally {
       setLoading(false);
+      isFetching = false;
     }
   };
 
-  // Network status monitoring
+  // Initialize - load from cache first
+  const initialize = async () => {
+    setLoading(true);
+    const hasCache = await loadFromCache();
+    
+    if (hasCache) {
+      // Background fetch
+      fetchCounts();
+    } else {
+      // No cache - fetch from network
+      await fetchCounts();
+    }
+  };
+
+  // Network monitoring
   useEffect(() => {
     const unsubscribe = NetInfo.addEventListener(state => {
       const newIsConnected = state.isConnected;
-      
       if (newIsConnected !== isConnected) {
         if (!newIsConnected) {
           showNetworkMessage('error');
         } else {
           showNetworkMessage('success');
-          setTimeout(() => {
-            fetchCounts();
-          }, 1500);
+          setTimeout(() => fetchCounts(), 1500);
         }
       }
-      
       setIsConnected(newIsConnected);
     });
     return () => unsubscribe();
@@ -152,293 +273,212 @@ export default function MoreScreen() {
   const showNetworkMessage = (type: 'error' | 'success') => {
     setShowNetworkAlert(true);
     setNetworkAlertType(type);
-    
-    Animated.timing(networkAlertAnim, {
-      toValue: 1,
-      duration: 300,
-      useNativeDriver: true,
-    }).start();
-    
-    if (type === 'success') {
-      setTimeout(() => {
-        hideNetworkMessage();
-      }, 3000);
-    }
+    Animated.timing(networkAlertAnim, { toValue: 1, duration: 300, useNativeDriver: true }).start();
+    if (type === 'success') setTimeout(() => hideNetworkMessage(), 3000);
   };
 
   const hideNetworkMessage = () => {
-    Animated.timing(networkAlertAnim, {
-      toValue: 0,
-      duration: 300,
-      useNativeDriver: true,
-    }).start(() => {
-      setShowNetworkAlert(false);
-    });
+    Animated.timing(networkAlertAnim, { toValue: 0, duration: 300, useNativeDriver: true }).start(() => setShowNetworkAlert(false));
   };
 
+  // Initialize on mount
   useEffect(() => {
-    fetchCounts();
+    initialize();
   }, []);
 
-  const handleAboutPress = () => {
-    router.push('/about-app');
-  };
+  // On focus - refresh in background
+  useFocusEffect(
+    useCallback(() => {
+      console.log('📍 More screen focused');
+      // Only fetch if cache exists and we're online
+      NetInfo.fetch().then(networkState => {
+        if (networkState.isConnected && cacheLoaded) {
+          fetchCounts();
+        }
+      });
+      return () => {};
+    }, [])
+  );
+
+  const handleAboutPress = () => router.push('/about-app');
 
   const renderNetworkAlert = () => {
     if (!showNetworkAlert) return null;
-
     const isError = networkAlertType === 'error';
-    const backgroundColor = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    const borderColor = isError ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
-    const iconColor = isError ? '#ef4444' : '#10b981';
+    const iconColor = isError ? colors.error : colors.success;
     const iconName = isError ? 'wifi-slash' : 'wifi';
     const title = isError ? 'No Network Connection' : 'Connection Restored';
-    const message = isError ? 'Check your internet connection' : 'Syncing with server...';
-
+    const message = isError ? 'Showing cached data' : 'Syncing with server...';
     return (
-      <Animated.View 
-        style={[
-          styles.networkAlert,
-          {
-            backgroundColor,
-            borderColor,
-            opacity: networkAlertAnim,
-            transform: [{
-              translateY: networkAlertAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [-20, 0]
-              })
-            }]
-          }
-        ]}
-      >
+      <Animated.View style={[styles.networkAlert, { backgroundColor: `${iconColor}15`, borderColor: `${iconColor}30`, opacity: networkAlertAnim, transform: [{ translateY: networkAlertAnim.interpolate({ inputRange: [0, 1], outputRange: [-20, 0] }) }] }]}>
         <View style={styles.networkAlertContent}>
-          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}>
-            <Icon name={iconName} size={16} color={iconColor} />
-          </View>
-          <View style={styles.networkAlertText}>
-            <Text style={[styles.networkAlertTitle, { color: iconColor }]}>
-              {title}
-            </Text>
-            <Text style={styles.networkAlertMessage}>
-              {message}
-            </Text>
-          </View>
-          <TouchableOpacity 
-            onPress={hideNetworkMessage}
-            style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}
-          >
-            <Icon name="xmark" size={14} color={iconColor} />
-          </TouchableOpacity>
+          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}><Icon name={iconName} size={16} color={iconColor} /></View>
+          <View style={styles.networkAlertText}><Text style={[styles.networkAlertTitle, { color: iconColor, fontFamily: 'Orbitron-Bold' }]}>{title}</Text><Text style={[styles.networkAlertMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{message}</Text></View>
+          <TouchableOpacity onPress={hideNetworkMessage} style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}><Icon name="xmark" size={14} color={iconColor} /></TouchableOpacity>
         </View>
       </Animated.View>
     );
   };
 
-  const totalBusinessValue = 1250000; // Mock value - replace with actual calculation
-
   const menuItems = [
-    {
-      id: 'invoices',
-      title: 'All Invoices',
-      icon: 'file-invoice-dollar',
-      iconColor: '#C3B1E1',
-      count: stats.totalInvoices,
-      action: () => router.push('/invoices'),
-    },
-    {
-      id: 'quotations',
-      title: 'All Quotations',
-      icon: 'quote-right',
-      iconColor: '#10b981',
-      count: stats.totalQuotations,
-      action: () => router.push('/quotations'),
-    },
-    {
-      id: 'products',
-      title: 'Products',
-      icon: 'box',
-      iconColor: '#8b5cf6',
-      count: stats.totalProducts,
-      action: () => router.push('/products'),
-    },
-    {
-      id: 'clients',
-      title: 'Clients',
-      icon: 'users',
-      iconColor: '#ec4899',
-      count: stats.totalClients,
-      action: () => router.push('/clients'),
-    },
-    {
-      id: 'about',
-      title: 'About App',
-      icon: 'circle-info',
-      iconColor: '#f59e0b',
-      count: null,
-      action: handleAboutPress,
-    },
+    { id: 'invoices', title: 'All Invoices', icon: 'file-invoice', iconColor: colors.primary, count: stats.totalInvoices, action: () => router.push('/invoices') },
+    { id: 'quotations', title: 'All Quotations', icon: 'quote-right', iconColor: '#4ea8de', count: stats.totalQuotations, action: () => router.push('/quotations') },
+    { id: 'products', title: 'Products', icon: 'box', iconColor: colors.warning, count: stats.totalProducts, action: () => router.push('/products') },
+    { id: 'clients', title: 'Clients', icon: 'users', iconColor: colors.success, count: stats.totalClients, action: () => router.push('/clients') },
+    { id: 'about', title: 'About App', icon: 'circle-info', iconColor: colors.textMuted, count: null, action: handleAboutPress },
   ];
 
+  // Show shimmer on first load only
+  const showShimmer = loading && !cacheLoaded;
+
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       
-      {/* Network Alert */}
       {renderNetworkAlert()}
       
       {/* Header */}
-      <View style={[styles.header, isSmallScreen && styles.headerSmall]}>
-        <View style={[styles.headerContent, isSmallScreen && styles.headerContentSmall]}>
-          <TouchableOpacity 
-            style={styles.backButton}
-            onPress={() => router.back()}
-          >
-            <Icon name="chevron-left" size={20} color="#C3B1E1" />
+      <View style={[styles.header, { backgroundColor: colors.background, borderBottomColor: colors.border }]}>
+        <View style={styles.headerContent}>
+          <TouchableOpacity style={[styles.backButton, { backgroundColor: `${colors.text}10` }]} onPress={() => router.back()}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
           </TouchableOpacity>
-          <Text style={[styles.headerTitle, isSmallScreen && styles.headerTitleSmall]}>More</Text>
-          <TouchableOpacity style={styles.settingsButton}>
-            <Icon name="cog" size={20} color="#8E8E93" />
-          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>More</Text>
+          <View style={{ width: 36 }} />
         </View>
-        {!isConnected && (
-          <View style={styles.offlineBadge}>
-            <Icon name="wifi-slash" size={10} color="#ef4444" />
-            <Text style={styles.offlineBadgeText}>Offline Mode</Text>
-          </View>
-        )}
       </View>
 
-      <ScrollView 
-        style={styles.content}
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.scrollContent}
-      >
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 80 }]}>
         {/* Business Card */}
-        <View style={styles.businessCard}>
+        <View style={[styles.businessCard, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
           <View style={styles.businessRow}>
             <View style={styles.logoContainer}>
-              <View style={styles.logo}>
-                <Icon name="bolt" size={40} color="#C3B1E1" />
-              </View>
+              <Image 
+                source={require('../assets/images/logo1.png')} 
+                style={styles.logoImage} 
+                resizeMode="contain"
+              />
             </View>
             <View style={styles.businessInfo}>
-              <Text style={styles.businessName}>Aksa Genset Services</Text>
+              <Text style={[styles.businessName, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>InvoicePro</Text>
               <View style={styles.businessBadge}>
-                <Icon name="check-circle" size={14} color="#10b981" />
-                <Text style={styles.businessBadgeText}>Business Pro</Text>
+                <Icon name="check-circle" size={12} color={colors.success} />
+                <Text style={[styles.businessBadgeText, { color: colors.success, fontFamily: 'Orbitron-Medium' }]}>Active</Text>
               </View>
-              <Text style={styles.businessLocation}>
-                <Icon name="location-dot" size={12} color="#8E8E93" /> Nairobi, Kenya
-              </Text>
             </View>
           </View>
           
-          {/* Stats Row */}
-          <View style={styles.statsRow}>
+          <View style={[styles.statsRow, { borderTopColor: colors.border }]}>
             <View style={styles.statItem}>
-              <Text style={styles.statValue}>{loading ? '...' : stats.totalInvoices}</Text>
-              <Text style={styles.statLabel}>Invoices</Text>
+              {showShimmer ? (
+                <ShimmerWave width={50} height={18} isDark={isDark} />
+              ) : (
+                <Text style={[styles.statValue, { color: colors.primary, fontFamily: 'Orbitron-Bold' }]}>{stats.totalInvoices}</Text>
+              )}
+              <Text style={[styles.statLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Invoices</Text>
             </View>
-            <View style={styles.statDivider} />
+            <View style={[styles.statDivider, { backgroundColor: colors.border }]} />
             <View style={styles.statItem}>
-              <Text style={styles.statValue}>{loading ? '...' : stats.totalQuotations}</Text>
-              <Text style={styles.statLabel}>Quotes</Text>
+              {showShimmer ? (
+                <ShimmerWave width={50} height={18} isDark={isDark} />
+              ) : (
+                <Text style={[styles.statValue, { color: '#4ea8de', fontFamily: 'Orbitron-Bold' }]}>{stats.totalQuotations}</Text>
+              )}
+              <Text style={[styles.statLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Quotations</Text>
             </View>
-            <View style={styles.statDivider} />
+            <View style={[styles.statDivider, { backgroundColor: colors.border }]} />
             <View style={styles.statItem}>
-              <Text style={[styles.statValue, { color: '#10b981' }]}>
-                {loading ? '...' : stats.totalProducts}
-              </Text>
-              <Text style={styles.statLabel}>Products</Text>
+              {showShimmer ? (
+                <ShimmerWave width={50} height={18} isDark={isDark} />
+              ) : (
+                <Text style={[styles.statValue, { color: colors.warning, fontFamily: 'Orbitron-Bold' }]}>{stats.totalProducts}</Text>
+              )}
+              <Text style={[styles.statLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Products</Text>
             </View>
-            <View style={styles.statDivider} />
+            <View style={[styles.statDivider, { backgroundColor: colors.border }]} />
             <View style={styles.statItem}>
-              <Text style={[styles.statValue, { color: '#ec4899' }]}>
-                {loading ? '...' : stats.totalClients}
-              </Text>
-              <Text style={styles.statLabel}>Clients</Text>
+              {showShimmer ? (
+                <ShimmerWave width={50} height={18} isDark={isDark} />
+              ) : (
+                <Text style={[styles.statValue, { color: colors.success, fontFamily: 'Orbitron-Bold' }]}>{stats.totalClients}</Text>
+              )}
+              <Text style={[styles.statLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Clients</Text>
             </View>
           </View>
         </View>
 
-        {/* Quick Stats */}
-        <View style={styles.quickStats}>
-          <View style={styles.quickStatCard}>
-            <Icon name="file-invoice-dollar" size={20} color="#C3B1E1" />
-            <Text style={styles.quickStatLabel}>Business Value</Text>
-            <Text style={styles.quickStatValue}>KES {totalBusinessValue.toLocaleString()}</Text>
-          </View>
-          <View style={styles.quickStatCard}>
-            <Icon name="calendar-star" size={20} color="#FFD166" />
-            <Text style={styles.quickStatLabel}>Established</Text>
-            <Text style={styles.quickStatValue}>2026</Text>
-          </View>
-        </View>
-
-        {/* Main Menu Section */}
+        {/* Menu Section */}
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Menu</Text>
+          <Text style={[styles.sectionTitle, { color: colors.textMuted, fontFamily: 'Orbitron-SemiBold' }]}>MENU</Text>
           
           {menuItems.map((item) => (
             <TouchableOpacity 
-              key={item.id}
-              style={styles.menuItem} 
+              key={item.id} 
+              style={[styles.menuItem, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]} 
               onPress={item.action}
+              activeOpacity={0.7}
             >
               <View style={[styles.menuIcon, { backgroundColor: `${item.iconColor}15` }]}>
-                <Icon name={item.icon} size={18} color={item.iconColor} />
+                <Icon name={item.icon} size={16} color={item.iconColor} />
               </View>
-              <Text style={styles.menuText}>{item.title}</Text>
+              <Text style={[styles.menuText, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{item.title}</Text>
               {item.count !== null && (
-                <View style={styles.countBadge}>
-                  <Text style={styles.countText}>{loading ? '...' : item.count}</Text>
+                <View style={[styles.countBadge, { backgroundColor: `${item.iconColor}10` }]}>
+                  {showShimmer ? (
+                    <ShimmerWave width={40} height={14} isDark={isDark} />
+                  ) : (
+                    <Text style={[styles.countText, { color: item.iconColor, fontFamily: 'Orbitron-Bold' }]}>{item.count}</Text>
+                  )}
                 </View>
               )}
-              <Icon name="chevron-right" size={16} color="#8E8E93" />
+              <Icon name="chevron-right" size={14} color={colors.textMuted} />
             </TouchableOpacity>
           ))}
         </View>
 
         {/* Quick Actions */}
         <View style={styles.quickActions}>
-          <Text style={styles.quickActionsTitle}>Quick Actions</Text>
+          <Text style={[styles.quickActionsTitle, { color: colors.textMuted, fontFamily: 'Orbitron-SemiBold' }]}>QUICK ACTIONS</Text>
           <View style={styles.actionsRow}>
             <TouchableOpacity 
-              style={styles.quickActionButton} 
+              style={[styles.quickActionButton, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]} 
               onPress={() => router.push('/create-invoice')}
+              activeOpacity={0.7}
             >
-              <View style={[styles.actionIcon, { backgroundColor: '#C3B1E120' }]}>
-                <Icon name="plus" size={18} color="#C3B1E1" />
+              <View style={[styles.actionIcon, { backgroundColor: `${colors.primary}15` }]}>
+                <Icon name="plus" size={16} color={colors.primary} />
               </View>
-              <Text style={styles.actionText}>New Invoice</Text>
+              <Text style={[styles.actionText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>New Invoice</Text>
             </TouchableOpacity>
             
             <TouchableOpacity 
-              style={styles.quickActionButton} 
+              style={[styles.quickActionButton, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]} 
               onPress={() => router.push('/create-quotation')}
+              activeOpacity={0.7}
             >
-              <View style={[styles.actionIcon, { backgroundColor: '#10b98120' }]}>
-                <Icon name="file-signature" size={18} color="#10b981" />
+              <View style={[styles.actionIcon, { backgroundColor: `#4ea8de15` }]}>
+                <Icon name="quote-right" size={16} color="#4ea8de" />
               </View>
-              <Text style={styles.actionText}>New Quote</Text>
+              <Text style={[styles.actionText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>New Quotation</Text>
             </TouchableOpacity>
           </View>
         </View>
 
-        {/* Connection Status */}
-        <View style={styles.connectionStatus}>
-          <Icon 
-            name={isConnected ? "wifi" : "wifi-slash"} 
-            size={12} 
-            color={isConnected ? "#10b981" : "#ef4444"} 
-          />
-          <Text style={[styles.connectionText, { color: isConnected ? "#10b981" : "#ef4444" }]}>
-            {isConnected ? 'Connected to server' : 'Offline mode'}
+        {/* Version Info */}
+        <View style={[styles.versionContainer, { backgroundColor: colors.cardSecondary, borderColor: colors.border }, !isDark && lightShadow]}>
+          <Icon name="code-branch" size={14} color={colors.textMuted} />
+          <Text style={[styles.versionText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+            Version {appVersion} ({buildNumber})
           </Text>
         </View>
 
-        <Text style={styles.version}>InvoicePro v1.0.0 (Build 2024)</Text>
+        {/* Connection Status */}
+        <View style={styles.connectionStatus}>
+          <Icon name={isConnected ? "wifi" : "wifi-slash"} size={12} color={isConnected ? colors.success : colors.error} />
+          <Text style={[styles.connectionText, { color: isConnected ? colors.success : colors.error, fontFamily: 'Orbitron-Regular' }]}>
+            {isConnected ? 'Connected to server' : 'Offline mode'}
+          </Text>
+        </View>
       </ScrollView>
       
       <BottomNav />
@@ -449,26 +489,23 @@ export default function MoreScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
   },
   networkAlert: {
-    marginHorizontal: 20,
+    marginHorizontal: 16,
     marginTop: 12,
-    marginBottom: 8,
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
     overflow: 'hidden',
   },
   networkAlertContent: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    padding: 12,
   },
   networkAlertIcon: {
     width: 32,
     height: 32,
-    borderRadius: 8,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
@@ -482,214 +519,125 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   networkAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
     fontSize: 12,
-    lineHeight: 16,
   },
   networkAlertClose: {
     width: 28,
     height: 28,
-    borderRadius: 14,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginLeft: 8,
   },
-  offlineBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginTop: 8,
-    marginLeft: 20,
-    gap: 4,
-  },
-  offlineBadgeText: {
-    color: '#ef4444',
-    fontSize: 10,
-    fontWeight: '600',
-  },
   header: {
-    backgroundColor: '#000000',
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  headerSmall: {
-    paddingVertical: 10,
   },
   headerContent: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
-  },
-  headerContentSmall: {
-    paddingHorizontal: 15,
+    paddingHorizontal: 16,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   headerTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: '700',
   },
-  headerTitleSmall: {
-    fontSize: 20,
-  },
-  settingsButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  content: {
-    flex: 1,
-  },
   scrollContent: {
-    paddingBottom: 100,
+    paddingHorizontal: 16,
+    paddingTop: 20,
   },
+  
+  // Business Card
   businessCard: {
-    backgroundColor: '#000000',
-    marginHorizontal: 20,                          
-    marginTop: 20,
-    marginBottom: 16,
-    padding: 20,
-    borderRadius: 16,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
+    padding: 16,
+    marginBottom: 16,
   },
   businessRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 20,
+    marginBottom: 16,
   },
   logoContainer: {
-    marginRight: 16,
+    marginRight: 12,
   },
-  logo: {
-    width: 70,
-    height: 70,
-    borderRadius: 35,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#C3B1E1',
+  logoImage: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
   },
   businessInfo: {
     flex: 1,
   },
   businessName: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '700',
-    color: '#FFFFFF',
     marginBottom: 4,
   },
   businessBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    marginBottom: 4,
+    gap: 6,
   },
   businessBadgeText: {
     fontSize: 12,
-    color: '#10b981',
     fontWeight: '500',
-  },
-  businessLocation: {
-    fontSize: 13,
-    color: '#8E8E93',
-    gap: 4,
   },
   statsRow: {
     flexDirection: 'row',
     justifyContent: 'space-around',
     alignItems: 'center',
-    paddingTop: 16,
+    paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: '#24262B',
   },
   statItem: {
     alignItems: 'center',
     flex: 1,
   },
   statValue: {
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '700',
-    color: '#C3B1E1',
-    marginBottom: 2,
+    marginBottom: 4,
   },
   statLabel: {
     fontSize: 11,
-    color: '#8E8E93',
   },
   statDivider: {
     width: 1,
     height: 30,
-    backgroundColor: '#24262B',
   },
-  quickStats: {
-    flexDirection: 'row',
-    gap: 12,
-    marginHorizontal: 20,
-    marginBottom: 24,
-  },
-  quickStatCard: {
-    flex: 1,
-    backgroundColor: '#000000',
-    borderRadius: 12,
-    padding: 14,
-    alignItems: 'center',
-    borderWidth: 1,               
-    borderColor: '#24262B',
-    gap: 6,
-  },
-  quickStatLabel: {
-    fontSize: 11,
-    color: '#8E8E93',
-  },
-  quickStatValue: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#FFFFFF',
-  },
+  
+  // Section
   section: {
-    marginBottom: 24,
-    paddingHorizontal: 20,
+    marginBottom: 16,
   },
   sectionTitle: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
-    color: '#8E8E93',
-    marginBottom: 12,
-    textTransform: 'uppercase',
+    marginBottom: 8,
     letterSpacing: 0.5,
   },
   menuItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#000000',
-    padding: 16,
-    borderRadius: 12,
+    padding: 14,
+    borderRadius: 7,
     marginBottom: 8,
     borderWidth: 1,
-    borderColor: '#24262B',
   },
   menuIcon: {
     width: 36,
     height: 36,
-    borderRadius: 8,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
@@ -698,33 +646,28 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 15,
     fontWeight: '500',
-    color: '#FFFFFF',
   },
   countBadge: {
-    backgroundColor: '#000000',
     paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
+    paddingVertical: 3,
+    borderRadius: 10,
     marginRight: 8,
-    borderWidth: 1,
-    borderColor: '#24262B',
+    minWidth: 36,
+    alignItems: 'center',
   },
   countText: {
-    color: '#C3B1E1',
     fontSize: 12,
     fontWeight: '600',
   },
+  
+  // Quick Actions
   quickActions: {
-    paddingHorizontal: 20,
-    marginTop: 8,
     marginBottom: 16,
   },
   quickActionsTitle: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
-    color: '#8E8E93',
-    marginBottom: 12,
-    textTransform: 'uppercase',
+    marginBottom: 8,
     letterSpacing: 0.5,
   },
   actionsRow: {
@@ -733,42 +676,49 @@ const styles = StyleSheet.create({
   },
   quickActionButton: {
     flex: 1,
-    backgroundColor: '#000000',
-    borderRadius: 12,
-    padding: 16,
+    borderRadius: 7,
+    padding: 14,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#24262B',
   },
   actionIcon: {
     width: 48,
     height: 48,
-    borderRadius: 24,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginBottom: 8,
   },
   actionText: {
-    color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '500',
-    textAlign: 'center',
   },
+  
+  // Version Container
+  versionContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    borderRadius: 7,
+    borderWidth: 1,
+    padding: 12,
+    marginBottom: 16,
+  },
+  versionText: {
+    fontSize: 12,
+  },
+  
+  // Connection Status
   connectionStatus: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    marginTop: 16,
+    marginTop: 8,
     marginBottom: 8,
   },
   connectionText: {
     fontSize: 12,
-  },
-  version: {
-    textAlign: 'center',
-    color: '#8E8E93',
-    fontSize: 12,
-    marginBottom: 20,
   },
 });

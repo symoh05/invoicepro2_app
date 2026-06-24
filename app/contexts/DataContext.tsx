@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { storage, Invoice, Quotation, Client, formatCurrency } from '../services/storage';
+import storage, { Invoice, Quotation, Client, formatCurrency } from '../services/storage';
 
 interface DataContextType {
   // Data
@@ -12,6 +12,10 @@ interface DataContextType {
     monthlyRevenue: number;
     pendingPayments: number;
   };
+  
+  // Loading states
+  isLoading: boolean;
+  isRefreshing: boolean;
   
   // Actions
   refreshData: () => Promise<void>;
@@ -48,6 +52,8 @@ export const DataProvider: React.FC<DataProviderProps> = ({ children }) => {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [quotations, setQuotations] = useState<Quotation[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [stats, setStats] = useState({
     totalInvoices: 0,
     activeQuotes: 0,
@@ -57,6 +63,7 @@ export const DataProvider: React.FC<DataProviderProps> = ({ children }) => {
 
   const refreshData = async () => {
     try {
+      setIsRefreshing(true);
       const [invoicesData, quotationsData, clientsData, statsData] = await Promise.all([
         storage.getInvoices(),
         storage.getQuotations(),
@@ -79,6 +86,9 @@ export const DataProvider: React.FC<DataProviderProps> = ({ children }) => {
       setStats(statsData);
     } catch (error) {
       console.error('Error refreshing data:', error);
+    } finally {
+      setIsRefreshing(false);
+      setIsLoading(false);
     }
   };
 
@@ -142,6 +152,8 @@ export const DataProvider: React.FC<DataProviderProps> = ({ children }) => {
     quotations,
     clients,
     stats,
+    isLoading,
+    isRefreshing,
     refreshData,
     addInvoice,
     addQuotation,
@@ -158,3 +170,5 @@ export const DataProvider: React.FC<DataProviderProps> = ({ children }) => {
 
   return <DataContext.Provider value={value}>{children}</DataContext.Provider>;
 };
+
+export default DataContext;

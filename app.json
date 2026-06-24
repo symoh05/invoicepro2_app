@@ -2,7 +2,7 @@
   "expo": {
     "name": "InvoicePro",
     "slug": "invoicepro",
-    "version": "1.0.1",
+    "version": "2.4.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "invoicepro",
@@ -11,7 +11,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.yourcompany.invoicepro",
-      "buildNumber": "1.0.1"
+      "buildNumber": "2.4.0"
     },
     "android": {
       "adaptiveIcon": {
@@ -23,7 +23,7 @@
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
       "package": "com.yourcompany.invoicepro",
-      "versionCode": 2,
+      "versionCode": 14,
       "permissions": [
         "android.permission.INTERNET",
         "android.permission.READ_EXTERNAL_STORAGE",
@@ -61,7 +61,9 @@
           "savePhotosPermission": "Allow InvoicePro to save invoices and quotations to your gallery.",
           "isAccessMediaLocationEnabled": true
         }
-      ]
+      ],
+      "expo-font",
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true,

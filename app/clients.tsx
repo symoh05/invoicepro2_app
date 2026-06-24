@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -10,18 +10,41 @@ import {
   useWindowDimensions,
   RefreshControl,
   Alert,
-  FlatList,
   TextInput,
   Animated,
   Modal,
+  Platform,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/FontAwesome6';
 import NetInfo from '@react-native-community/netinfo';
+import { useTheme } from './contexts/ThemeContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // Supabase configuration
 const SUPABASE_URL = 'https://balpwwwsmekiwtznuqnd.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_MXWTSjd8S8no2SgVip5RPw_DNhJsk6e';
+
+// Cache keys
+const CACHE_KEYS = {
+  CLIENTS: '@cache:clients',
+};
+
+// Light theme shadow - only for outer containers
+const lightShadow = {
+  ...Platform.select({
+    ios: {
+      shadowColor: '#000000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.08,
+      shadowRadius: 4,
+    },
+    android: {
+      elevation: 2,
+    },
+  }),
+};
 
 interface Client {
   id: string;
@@ -35,87 +58,46 @@ interface Client {
   total_amount: number;
 }
 
-interface Invoice {
-  id: string;
-  invoice_number: string;
-  client_name: string;
-  client_email: string;
-  total: number;
-  status: string;
-  due_date: string;
-  issue_date: string;
-  created_at: string;
-}
-
-interface Quotation {
-  id: string;
-  quotation_number: string;
-  client_name: string;
-  client_email: string;
-  total: number;
-  status: string;
-  valid_until: string;
-  issue_date: string;
-  created_at: string;
-}
+// GLOBAL CACHE - persists across component remounts
+let globalClients: Client[] = [];
+let globalCacheLoaded = false;
+let isFetchingInProgress = false;
+let lastFetchTime = 0;
+const FETCH_DEBOUNCE_MS = 10000;
 
 // Shimmer Components
-const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number | string; height: number; style?: any; borderRadius?: number }) => {
-  const shimmerAnim = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    Animated.loop(
-      Animated.sequence([
-        Animated.timing(shimmerAnim, {
-          toValue: 1,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-        Animated.timing(shimmerAnim, {
-          toValue: 0,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-      ])
-    ).start();
-  }, []);
-
-  const translateX = shimmerAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-200, 200],
-  });
-
+const ShimmerBlock = ({ width, height, isDark, style }: { width: number | string; height: number; isDark: boolean; style?: any }) => {
+  const baseColor = isDark ? '#1a1c21' : '#E5E5E5';
   return (
-    <View style={[{ width, height, backgroundColor: '#1a1c21', borderRadius, overflow: 'hidden' }, style]}>
-      <Animated.View
-        style={{
-          width: '100%',
-          height: '100%',
-          backgroundColor: 'rgba(255, 255, 255, 0.08)',
-          transform: [{ translateX }],
-        }}
-      />
-    </View>
+    <View style={[{ width, height, backgroundColor: baseColor, borderRadius: 7 }, style]} />
   );
 };
 
-const ShimmerClientCard = () => (
-  <View style={[styles.clientCard, { backgroundColor: '#000000', borderColor: '#24262B' }]}>
+const ShimmerClientCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.clientCard, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5' }]}>
     <View style={styles.clientCardHeader}>
-      <ShimmerLine width={48} height={48} borderRadius={24} />
+      <ShimmerBlock width={44} height={44} isDark={isDark} style={{ borderRadius: 22 }} />
       <View style={styles.clientInfo}>
-        <ShimmerLine width={150} height={18} borderRadius={6} style={{ marginBottom: 4 }} />
-        <ShimmerLine width={100} height={14} borderRadius={6} style={{ marginBottom: 4 }} />
-        <ShimmerLine width={120} height={14} borderRadius={6} />
+        <ShimmerBlock width={150} height={16} isDark={isDark} style={{ marginBottom: 4 }} />
+        <ShimmerBlock width={100} height={12} isDark={isDark} style={{ marginBottom: 4 }} />
+        <ShimmerBlock width={80} height={12} isDark={isDark} />
       </View>
-      <ShimmerLine width={32} height={32} borderRadius={8} />
+      <ShimmerBlock width={28} height={28} isDark={isDark} style={{ borderRadius: 6 }} />
     </View>
     <View style={styles.clientCardBody}>
-      <ShimmerLine width={200} height={14} borderRadius={4} style={{ marginBottom: 8 }} />
-      <ShimmerLine width={180} height={14} borderRadius={4} style={{ marginBottom: 12 }} />
-      <View style={{ flexDirection: 'row', justifyContent: 'space-between', paddingTop: 12 }}>
-        <ShimmerLine width={80} height={12} borderRadius={4} />
-        <ShimmerLine width={80} height={12} borderRadius={4} />
+      <View style={styles.contactRow}>
+        <ShimmerBlock width={11} height={11} isDark={isDark} />
+        <ShimmerBlock width={45} height={11} isDark={isDark} />
+        <ShimmerBlock width={150} height={11} isDark={isDark} />
+      </View>
+      <View style={styles.contactRow}>
+        <ShimmerBlock width={11} height={11} isDark={isDark} />
+        <ShimmerBlock width={45} height={11} isDark={isDark} />
+        <ShimmerBlock width={120} height={11} isDark={isDark} />
+      </View>
+      <View style={[styles.documentsRow, { borderTopColor: isDark ? '#333333' : '#E5E5E5', marginTop: 8, paddingTop: 8 }]}>
+        <ShimmerBlock width={80} height={11} isDark={isDark} />
+        <ShimmerBlock width={80} height={11} isDark={isDark} />
       </View>
     </View>
   </View>
@@ -125,20 +107,77 @@ export default function ClientsScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
   const isSmallScreen = width < 375;
+  const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   
-  const [clients, setClients] = useState<Client[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [clients, setClients] = useState<Client[]>(globalClients);
+  const [loading, setLoading] = useState(!globalCacheLoaded);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showActionsModal, setShowActionsModal] = useState(false);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
+
+  // Network state
+  const [isConnected, setIsConnected] = useState<boolean>(true);
+  const [showNetworkAlert, setShowNetworkAlert] = useState(false);
+  const [networkAlertType, setNetworkAlertType] = useState<'error' | 'success'>('error');
+  const networkAlertAnim = useRef(new Animated.Value(0)).current;
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+
+  // ============ CACHE FUNCTIONS ============
   
-  // Fetch clients from invoices and quotations
-  const fetchClients = async () => {
+  const loadFromCache = async () => {
     try {
-      setRefreshing(true);
+      const cached = await AsyncStorage.getItem(CACHE_KEYS.CLIENTS);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        globalClients = parsed;
+        setClients(parsed);
+        globalCacheLoaded = true;
+        setLoading(false);
+        console.log('✅ Loaded clients from cache');
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('Error loading clients from cache:', error);
+      return false;
+    }
+  };
+
+  const saveToCache = async (clientsData: Client[]) => {
+    try {
+      await AsyncStorage.setItem(CACHE_KEYS.CLIENTS, JSON.stringify(clientsData));
+      globalClients = clientsData;
+      setClients(clientsData);
+      console.log('💾 Saved clients to cache');
+    } catch (error) {
+      console.error('Error saving clients to cache:', error);
+    }
+  };
+
+  // Fetch clients from Supabase
+  const fetchClients = async () => {
+    if (isFetchingInProgress) return;
+    
+    const now = Date.now();
+    if (now - lastFetchTime < FETCH_DEBOUNCE_MS && globalCacheLoaded) {
+      console.log('⏳ Skipping fetch - too soon (debounced)');
+      return;
+    }
+    
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      showNetworkMessage('error');
+      if (!globalCacheLoaded) setLoading(false);
+      return;
+    }
+
+    try {
+      isFetchingInProgress = true;
+      lastFetchTime = now;
+      console.log('🌐 Fetching clients from Supabase...');
       
-      // Fetch invoices
       const invoicesResponse = await fetch(`${SUPABASE_URL}/rest/v1/invoices?select=id,client_name,client_email,client_phone,client_address,total,status&order=created_at.desc`, {
         headers: {
           'apikey': SUPABASE_KEY,
@@ -147,7 +186,6 @@ export default function ClientsScreen() {
         },
       });
 
-      // Fetch quotations
       const quotationsResponse = await fetch(`${SUPABASE_URL}/rest/v1/quotations?select=id,client_name,client_email,client_phone,client_company,client_address,total,status&order=created_at.desc`, {
         headers: {
           'apikey': SUPABASE_KEY,
@@ -157,14 +195,12 @@ export default function ClientsScreen() {
       });
 
       if (invoicesResponse.ok && quotationsResponse.ok) {
-        const invoicesData: Invoice[] = await invoicesResponse.json();
-        const quotationsData: Quotation[] = await quotationsResponse.json();
+        const invoicesData = await invoicesResponse.json();
+        const quotationsData = await quotationsResponse.json();
         
-        // Process and combine clients from both sources
         const clientsMap = new Map<string, Client>();
         
-        // Process invoices
-        invoicesData.forEach((invoice: Invoice) => {
+        invoicesData.forEach((invoice: any) => {
           if (!invoice.client_name) return;
           
           const clientKey = `${invoice.client_name.toLowerCase()}-${invoice.client_email?.toLowerCase() || ''}`;
@@ -174,9 +210,9 @@ export default function ClientsScreen() {
               id: clientKey,
               name: invoice.client_name,
               email: invoice.client_email || '',
-              phone: '',
+              phone: invoice.client_phone || '',
               company: '',
-              address: '',
+              address: invoice.client_address || '',
               invoice_count: 0,
               quotation_count: 0,
               total_amount: 0,
@@ -188,10 +224,12 @@ export default function ClientsScreen() {
           if (invoice.status === 'paid') {
             client.total_amount += parseFloat(invoice.total.toString());
           }
+          if (invoice.client_phone && !client.phone) {
+            client.phone = invoice.client_phone;
+          }
         });
         
-        // Process quotations
-        quotationsData.forEach((quotation: Quotation) => {
+        quotationsData.forEach((quotation: any) => {
           if (!quotation.client_name) return;
           
           const clientKey = `${quotation.client_name.toLowerCase()}-${quotation.client_email?.toLowerCase() || ''}`;
@@ -201,9 +239,9 @@ export default function ClientsScreen() {
               id: clientKey,
               name: quotation.client_name,
               email: quotation.client_email || '',
-              phone: '',
-              company: '',
-              address: '',
+              phone: quotation.client_phone || '',
+              company: quotation.client_company || '',
+              address: quotation.client_address || '',
               invoice_count: 0,
               quotation_count: 0,
               total_amount: 0,
@@ -212,7 +250,6 @@ export default function ClientsScreen() {
           
           const client = clientsMap.get(clientKey)!;
           client.quotation_count++;
-          // Update contact info if available from quotation
           if (quotation.client_phone && !client.phone) {
             client.phone = quotation.client_phone;
           }
@@ -221,30 +258,117 @@ export default function ClientsScreen() {
           }
         });
         
-        // Convert map to array and sort by name
         const clientsArray = Array.from(clientsMap.values()).sort((a, b) => 
           a.name.localeCompare(b.name)
         );
         
-        setClients(clientsArray);
-      } else {
-        throw new Error(`Failed to fetch data`);
+        await saveToCache(clientsArray);
+        globalCacheLoaded = true;
+        console.log('✅ Clients fetched and cached');
       }
-    } catch (error: any) {
+    } catch (error) {
       console.error('Error fetching clients:', error);
-      Alert.alert('Error', 'Failed to load clients');
+      if (!globalCacheLoaded) {
+        Alert.alert('Error', 'Failed to load clients');
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
+      isFetchingInProgress = false;
     }
   };
 
+  // Initialize - load from cache first
+  const initialize = async () => {
+    setLoading(true);
+    const hasCache = await loadFromCache();
+    
+    if (hasCache) {
+      // Background fetch
+      fetchClients();
+    } else {
+      // No cache - fetch from network
+      await fetchClients();
+    }
+  };
+
+  // Network status monitoring
   useEffect(() => {
-    fetchClients();
+    const unsubscribe = NetInfo.addEventListener(state => {
+      const newIsConnected = state.isConnected;
+      
+      if (newIsConnected !== isConnected) {
+        if (!newIsConnected) {
+          showNetworkMessage('error');
+        } else {
+          showNetworkMessage('success');
+          setTimeout(() => {
+            fetchClients();
+          }, 1500);
+        }
+      }
+      
+      setIsConnected(newIsConnected);
+    });
+
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 500,
+      useNativeDriver: true,
+    }).start();
+
+    return () => unsubscribe();
+  }, [isConnected]);
+
+  const showNetworkMessage = (type: 'error' | 'success') => {
+    setShowNetworkAlert(true);
+    setNetworkAlertType(type);
+    
+    Animated.timing(networkAlertAnim, {
+      toValue: 1,
+      duration: 300,
+      useNativeDriver: true,
+    }).start();
+    
+    if (type === 'success') {
+      setTimeout(() => {
+        hideNetworkMessage();
+      }, 3000);
+    }
+  };
+
+  const hideNetworkMessage = () => {
+    Animated.timing(networkAlertAnim, {
+      toValue: 0,
+      duration: 300,
+      useNativeDriver: true,
+    }).start(() => {
+      setShowNetworkAlert(false);
+    });
+  };
+
+  // Initialize on mount
+  useEffect(() => {
+    initialize();
   }, []);
 
+  // On focus - refresh in background
+  useFocusEffect(
+    useCallback(() => {
+      console.log('📍 Clients screen focused');
+      NetInfo.fetch().then(networkState => {
+        if (networkState.isConnected && globalCacheLoaded) {
+          fetchClients();
+        }
+      });
+      return () => {};
+    }, [])
+  );
+
   const onRefresh = async () => {
+    setRefreshing(true);
     await fetchClients();
+    setRefreshing(false);
   };
 
   const formatCurrency = (amount: number) => {
@@ -308,43 +432,97 @@ export default function ClientsScreen() {
     }
   };
 
-  const renderHeader = () => (
-    <View style={[styles.header, isSmallScreen && styles.headerSmall]}>
-      <View style={[styles.headerContent, isSmallScreen && styles.headerContentSmall]}>
-        <View style={styles.headerTitleContainer}>
+  const renderNetworkAlert = () => {
+    if (!showNetworkAlert) return null;
+
+    const isError = networkAlertType === 'error';
+    const backgroundColor = isError ? `${colors.error}20` : `${colors.success}20`;
+    const borderColor = isError ? `${colors.error}40` : `${colors.success}40`;
+    const iconColor = isError ? colors.error : colors.success;
+    const iconName = isError ? 'wifi-slash' : 'wifi';
+    const title = isError ? 'No Network Connection' : 'Connection Restored';
+    const message = isError ? 'Showing cached data' : 'Syncing with server...';
+
+    return (
+      <Animated.View 
+        style={[
+          styles.networkAlert,
+          {
+            backgroundColor,
+            borderColor,
+            opacity: networkAlertAnim,
+            transform: [{
+              translateY: networkAlertAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [-20, 0]
+              })
+            }]
+          }
+        ]}
+      >
+        <View style={styles.networkAlertContent}>
+          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}>
+            <Icon name={iconName} size={16} color={iconColor} />
+          </View>
+          <View style={styles.networkAlertText}>
+            <Text style={[styles.networkAlertTitle, { color: iconColor, fontFamily: 'Orbitron-Bold' }]}>
+              {title}
+            </Text>
+            <Text style={[styles.networkAlertMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              {message}
+            </Text>
+          </View>
           <TouchableOpacity 
-            style={styles.backButton}
-            onPress={() => router.back()}
+            onPress={hideNetworkMessage}
+            style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}
           >
-            <Icon name="chevron-left" size={20} color="#C3B1E1" />
+            <Icon name="xmark" size={14} color={iconColor} />
           </TouchableOpacity>
-          <Text style={[styles.headerTitle, isSmallScreen && styles.headerTitleSmall]}>Clients</Text>
         </View>
+      </Animated.View>
+    );
+  };
+
+  const renderHeader = () => (
+    <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+      <View style={styles.headerContent}>
         <TouchableOpacity 
-          style={styles.refreshButton}
+          style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}
+          onPress={() => router.back()}
+        >
+          <Icon name="arrow-left" size={20} color={colors.text} />
+        </TouchableOpacity>
+        <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Clients</Text>
+        <TouchableOpacity 
+          style={[styles.refreshButton, { backgroundColor: `${colors.text}10` }]}
           onPress={onRefresh}
         >
-          <Icon name="rotate" size={16} color="#C3B1E1" />
+          <Icon name="rotate" size={16} color={colors.text} />
         </TouchableOpacity>
       </View>
+      {!isConnected && (
+        <View style={[styles.offlineBadge, { backgroundColor: `${colors.error}20` }]}>
+          <Icon name="wifi-slash" size={10} color={colors.error} />
+          <Text style={[styles.offlineBadgeText, { color: colors.error, fontFamily: 'Orbitron-Regular' }]}>Offline Mode</Text>
+        </View>
+      )}
     </View>
   );
 
   const renderSearchBar = () => (
-    <View style={[styles.searchContainer, isSmallScreen && styles.searchContainerSmall]}>
-      <View style={styles.searchInputContainer}>
-        <Icon name="search" size={16} color="#8E8E93" style={styles.searchIcon} />
+    <View style={[styles.searchContainer, { backgroundColor: colors.background }]}>
+      <View style={[styles.searchInputContainer, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+        <Icon name="search" size={16} color={colors.textMuted} style={styles.searchIcon} />
         <TextInput
-          style={[styles.searchInput, isSmallScreen && styles.searchInputSmall]}
-          placeholder="Search clients..."
-          placeholderTextColor="#8E8E93"
+          style={[styles.searchInput, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
+          placeholder="Search clients by name, email or company..."
+          placeholderTextColor={colors.textMuted}
           value={searchQuery}
           onChangeText={setSearchQuery}
-          clearButtonMode="while-editing"
         />
         {searchQuery.length > 0 && (
           <TouchableOpacity onPress={() => setSearchQuery('')}>
-            <Icon name="times" size={16} color="#8E8E93" />
+            <Icon name="times" size={16} color={colors.textMuted} />
           </TouchableOpacity>
         )}
       </View>
@@ -353,88 +531,91 @@ export default function ClientsScreen() {
 
   const renderClientCard = ({ item }: { item: Client }) => {
     return (
-      <TouchableOpacity
-        style={styles.clientCard}
-        activeOpacity={0.7}
-        onPress={() => handleAction('view', item)}
-        onLongPress={() => {
-          setSelectedClient(item);
-          setShowActionsModal(true);
-        }}
-      >
-        <View style={styles.clientCardHeader}>
-          <View style={styles.clientAvatar}>
-            <Text style={styles.clientAvatarText}>
-              {item.name.charAt(0).toUpperCase()}
-            </Text>
-          </View>
-          <View style={styles.clientInfo}>
-            <Text style={styles.clientName} numberOfLines={1}>{item.name}</Text>
-            {item.company && (
-              <Text style={styles.clientCompany} numberOfLines={1}>{item.company}</Text>
-            )}
-            {item.total_amount > 0 && (
-              <Text style={styles.clientTotalAmount}>
-                {formatCurrency(item.total_amount)}
+      <View style={[styles.clientCard, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+        <TouchableOpacity
+          activeOpacity={0.7}
+          onPress={() => handleAction('view', item)}
+          style={styles.clientCardTouchable}
+        >
+          <View style={styles.clientCardHeader}>
+            <View style={[styles.clientAvatar, { backgroundColor: `${colors.text}15` }]}>
+              <Text style={[styles.clientAvatarText, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
+                {item.name.charAt(0).toUpperCase()}
               </Text>
-            )}
+            </View>
+            <View style={styles.clientInfo}>
+              <Text style={[styles.clientName, { color: colors.text, fontFamily: 'Orbitron-Bold' }]} numberOfLines={1}>{item.name}</Text>
+              {item.company && (
+                <Text style={[styles.clientCompany, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]} numberOfLines={1}>{item.company}</Text>
+              )}
+              {item.total_amount > 0 && (
+                <Text style={[styles.clientTotalAmount, { color: colors.success, fontFamily: 'Orbitron-SemiBold' }]}>
+                  {formatCurrency(item.total_amount)}
+                </Text>
+              )}
+            </View>
           </View>
-          <TouchableOpacity 
-            style={styles.moreButton}
-            onPress={(e) => {
-              e.stopPropagation();
-              setSelectedClient(item);
-              setShowActionsModal(true);
-            }}
-          >
-            <Icon name="ellipsis-vertical" size={16} color="#8E8E93" />
-          </TouchableOpacity>
-        </View>
 
-        <View style={styles.clientCardBody}>
-          {item.email && (
-            <View style={styles.contactRow}>
-              <Icon name="envelope" size={12} color="#8E8E93" />
-              <Text style={styles.contactText} numberOfLines={1}>{item.email}</Text>
-            </View>
-          )}
-          
-          {item.phone && (
-            <View style={styles.contactRow}>
-              <Icon name="phone" size={12} color="#8E8E93" />
-              <Text style={styles.contactText} numberOfLines={1}>{item.phone}</Text>
-            </View>
-          )}
-          
-          <View style={styles.documentsRow}>
-            <View style={styles.documentCount}>
-              <Icon name="file-invoice-dollar" size={12} color="#C3B1E1" />
-              <Text style={styles.documentCountText}>{item.invoice_count} Invoices</Text>
-            </View>
-            <View style={styles.documentCount}>
-              <Icon name="quote-right" size={12} color="#10b981" />
-              <Text style={styles.documentCountText}>{item.quotation_count} Quotes</Text>
+          <View style={styles.clientCardBody}>
+            {item.email && (
+              <View style={styles.contactRow}>
+                <Icon name="envelope" size={12} color={colors.textMuted} />
+                <Text style={[styles.contactLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Email:</Text>
+                <Text style={[styles.contactText, { color: colors.text, fontFamily: 'Orbitron-Regular' }]} numberOfLines={1}>{item.email}</Text>
+              </View>
+            )}
+            
+            {item.phone && (
+              <View style={styles.contactRow}>
+                <Icon name="phone" size={12} color={colors.textMuted} />
+                <Text style={[styles.contactLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Phone:</Text>
+                <Text style={[styles.contactText, { color: colors.text, fontFamily: 'Orbitron-Regular' }]} numberOfLines={1}>{item.phone}</Text>
+              </View>
+            )}
+            
+            <View style={[styles.documentsRow, { borderTopColor: colors.border }]}>
+              <View style={styles.documentCount}>
+                <Icon name="file-invoice" size={12} color={colors.textMuted} />
+                <Text style={[styles.documentCountText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{item.invoice_count} Invoices</Text>
+              </View>
+              <View style={styles.documentCount}>
+                <Icon name="quote-right" size={12} color={colors.textMuted} />
+                <Text style={[styles.documentCountText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{item.quotation_count} Quotes</Text>
+              </View>
             </View>
           </View>
-        </View>
-      </TouchableOpacity>
+        </TouchableOpacity>
+        
+        {/* Menu Icon at top right of each card */}
+        <TouchableOpacity 
+          style={[styles.menuButton, { backgroundColor: `${colors.text}10` }]}
+          onPress={() => {
+            setSelectedClient(item);
+            setShowActionsModal(true);
+          }}
+        >
+          <Icon name="ellipsis-v" size={16} color={colors.textMuted} />
+        </TouchableOpacity>
+      </View>
     );
   };
 
   const renderEmptyState = () => (
-    <View style={styles.emptyState}>
-      <Icon name="users" size={60} color="#8E8E93" />
-      <Text style={styles.emptyStateTitle}>No clients found</Text>
-      <Text style={styles.emptyStateSubtitle}>
+    <View style={[styles.emptyState, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+      <Icon name="users" size={50} color={colors.textMuted} />
+      <Text style={[styles.emptyStateTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>No clients found</Text>
+      <Text style={[styles.emptyStateSubtitle, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
         {searchQuery ? 'Try changing your search criteria' : 'Create invoices or quotes to automatically add clients'}
       </Text>
       {!searchQuery && (
-        <TouchableOpacity 
-          style={styles.emptyStateButton}
+        <TouchableOpacity
+          style={[styles.emptyStateButton, { backgroundColor: colors.primary }]}
           onPress={() => router.push('/create-invoice')}
         >
-          <Icon name="plus" size={16} color="#000000" />
-          <Text style={styles.emptyStateButtonText}>Create First Invoice</Text>
+          <Icon name="plus" size={14} color={isDark ? '#000000' : '#FFFFFF'} />
+          <Text style={[styles.emptyStateButtonText, { fontFamily: 'Orbitron-Bold', color: isDark ? '#000000' : '#FFFFFF' }]}>
+            Create First Invoice
+          </Text>
         </TouchableOpacity>
       )}
     </View>
@@ -442,11 +623,11 @@ export default function ClientsScreen() {
 
   const renderActionsModal = () => {
     const actions = [
-      { label: 'View Details', icon: 'eye', color: '#C3B1E1', action: 'view' },
-      { label: 'Create Invoice', icon: 'file-invoice-dollar', color: '#C3B1E1', action: 'create_invoice' },
-      { label: 'Create Quote', icon: 'quote-right', color: '#10b981', action: 'create_quotation' },
-      { label: 'Edit Client', icon: 'pen-to-square', color: '#f59e0b', action: 'edit' },
-      { label: 'Share Contact', icon: 'share', color: '#3b82f6', action: 'share' },
+      { label: 'View Details', icon: 'eye', color: colors.text, action: 'view' },
+      { label: 'Create Invoice', icon: 'file-invoice', color: colors.text, action: 'create_invoice' },
+      { label: 'Create Quote', icon: 'quote-right', color: colors.text, action: 'create_quotation' },
+      { label: 'Edit Client', icon: 'edit', color: colors.text, action: 'edit' },
+      { label: 'Share Contact', icon: 'share-alt', color: colors.text, action: 'share' },
     ];
     
     return (
@@ -461,24 +642,24 @@ export default function ClientsScreen() {
           activeOpacity={1}
           onPress={() => setShowActionsModal(false)}
         >
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Client Actions</Text>
+          <View style={[styles.modalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
+              <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Client Actions</Text>
               <TouchableOpacity onPress={() => setShowActionsModal(false)}>
-                <Icon name="times" size={20} color="#8E8E93" />
+                <Icon name="times" size={18} color={colors.textMuted} />
               </TouchableOpacity>
             </View>
             
             {selectedClient && (
-              <View style={styles.modalInfo}>
-                <View style={styles.modalClientAvatar}>
-                  <Text style={styles.modalClientAvatarText}>
+              <View style={[styles.modalInfo, { borderBottomColor: colors.border }]}>
+                <View style={[styles.modalClientAvatar, { backgroundColor: `${colors.text}15` }]}>
+                  <Text style={[styles.modalClientAvatarText, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
                     {selectedClient.name.charAt(0).toUpperCase()}
                   </Text>
                 </View>
-                <Text style={styles.modalClientName}>{selectedClient.name}</Text>
+                <Text style={[styles.modalClientName, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{selectedClient.name}</Text>
                 {selectedClient.company && (
-                  <Text style={styles.modalClientCompany}>{selectedClient.company}</Text>
+                  <Text style={[styles.modalClientCompany, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{selectedClient.company}</Text>
                 )}
               </View>
             )}
@@ -487,11 +668,11 @@ export default function ClientsScreen() {
               {actions.map((action, index) => (
                 <TouchableOpacity
                   key={index}
-                  style={styles.modalActionButton}
+                  style={[styles.modalActionButton, { borderBottomColor: `${colors.textMuted}20` }]}
                   onPress={() => selectedClient && handleAction(action.action, selectedClient)}
                 >
-                  <Icon name={action.icon as any} size={18} color={action.color} />
-                  <Text style={styles.modalActionText}>
+                  <Icon name={action.icon as any} size={16} color={action.color} />
+                  <Text style={[styles.modalActionText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>
                     {action.label}
                   </Text>
                 </TouchableOpacity>
@@ -503,7 +684,6 @@ export default function ClientsScreen() {
     );
   };
 
-  // Filter clients based on search
   const filteredClients = clients.filter(client =>
     client.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     client.email.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -511,33 +691,55 @@ export default function ClientsScreen() {
     (client.phone && client.phone.toLowerCase().includes(searchQuery.toLowerCase()))
   );
 
-  // SHIMMER LOADING STATE
-  if (loading) {
+  // Show shimmer on first load only
+  const showShimmer = loading && !globalCacheLoaded;
+
+  if (showShimmer) {
     return (
-      <SafeAreaView style={styles.container}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <View style={[styles.header, { backgroundColor: '#000000' }]}>
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
           <View style={styles.headerContent}>
-            <View style={styles.headerTitleContainer}>
-              <View style={[styles.backButton, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]} />
-              <ShimmerLine width={80} height={26} borderRadius={4} />
-            </View>
-            <ShimmerLine width={36} height={36} borderRadius={8} />
+            <TouchableOpacity style={[styles.backButton, { backgroundColor: `${colors.text}10` }]} onPress={() => router.back()}>
+              <Icon name="arrow-left" size={20} color={colors.text} />
+            </TouchableOpacity>
+            <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Clients</Text>
+            <TouchableOpacity style={[styles.refreshButton, { backgroundColor: `${colors.text}10` }]} onPress={onRefresh}>
+              <Icon name="rotate" size={16} color={colors.text} />
+            </TouchableOpacity>
           </View>
         </View>
-        <View style={styles.searchContainer}>
-          <ShimmerLine width="100%" height={48} borderRadius={8} />
+        
+        <View style={[styles.searchContainer, { backgroundColor: colors.background }]}>
+          <View style={[styles.searchInputContainer, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Icon name="search" size={16} color={colors.textMuted} style={styles.searchIcon} />
+            <TextInput
+              style={[styles.searchInput, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
+              placeholder="Search clients..."
+              placeholderTextColor={colors.textMuted}
+              value={searchQuery}
+              onChangeText={setSearchQuery}
+              editable={false}
+            />
+          </View>
         </View>
+        
         <ScrollView 
           showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 80 }]}
         >
-          <ShimmerLine width={120} height={24} borderRadius={4} style={{ marginBottom: 16, marginLeft: 20 }} />
+          <View style={styles.resultsHeader}>
+            <ShimmerBlock width={100} height={16} isDark={isDark} />
+            <ShimmerBlock width={80} height={11} isDark={isDark} style={{ marginTop: 4 }} />
+          </View>
+          
           <View style={styles.clientsList}>
-            <ShimmerClientCard />
-            <ShimmerClientCard />
-            <ShimmerClientCard />
-            <ShimmerClientCard />
+            <ShimmerClientCard isDark={isDark} />
+            <ShimmerClientCard isDark={isDark} />
+            <ShimmerClientCard isDark={isDark} />
+            <ShimmerClientCard isDark={isDark} />
+            <ShimmerClientCard isDark={isDark} />
+            <ShimmerClientCard isDark={isDark} />
           </View>
         </ScrollView>
       </SafeAreaView>
@@ -545,50 +747,48 @@ export default function ClientsScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
-      {renderHeader()}
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       
-      <View style={styles.mainContent}>
-        {renderSearchBar()}
-        
-        <ScrollView 
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.scrollContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={onRefresh}
-              tintColor="#C3B1E1"
-              colors={['#C3B1E1']}
-            />
-          }
-        >
-          <View style={styles.resultsHeader}>
-            <Text style={styles.resultsTitle}>
-              {filteredClients.length} {filteredClients.length === 1 ? 'Client' : 'Clients'}
+      {renderNetworkAlert()}
+      {renderHeader()}
+      {renderSearchBar()}
+      
+      <Animated.ScrollView 
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 80 }]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={colors.text}
+          />
+        }
+        style={{ opacity: fadeAnim }}
+      >
+        <View style={styles.resultsHeader}>
+          <Text style={[styles.resultsTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
+            {filteredClients.length} {filteredClients.length === 1 ? 'Client' : 'Clients'}
+          </Text>
+          {searchQuery && (
+            <Text style={[styles.resultsSubtitle, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              Found {filteredClients.length} {filteredClients.length === 1 ? 'result' : 'results'}
             </Text>
-            {searchQuery && (
-              <Text style={styles.resultsSubtitle}>
-                Found {filteredClients.length} {filteredClients.length === 1 ? 'result' : 'results'}
-              </Text>
-            )}
-          </View>
-
-          {filteredClients.length > 0 ? (
-            <FlatList
-              data={filteredClients}
-              renderItem={renderClientCard}
-              keyExtractor={(item) => item.id}
-              scrollEnabled={false}
-              contentContainerStyle={styles.clientsList}
-              showsVerticalScrollIndicator={false}
-            />
-          ) : (
-            renderEmptyState()
           )}
-        </ScrollView>
-      </View>
+        </View>
+
+        {filteredClients.length > 0 ? (
+          <View style={styles.clientsList}>
+            {filteredClients.map((client) => (
+              <View key={client.id}>
+                {renderClientCard({ item: client })}
+              </View>
+            ))}
+          </View>
+        ) : (
+          renderEmptyState()
+        )}
+      </Animated.ScrollView>
       
       {renderActionsModal()}
     </SafeAreaView>
@@ -598,73 +798,104 @@ export default function ClientsScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
+  },
+  // Network Alert Styles
+  networkAlert: {
+    marginHorizontal: 16,
+    marginTop: 12,
+    marginBottom: 8,
+    borderRadius: 7,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  networkAlertContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  networkAlertIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 7,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 10,
+  },
+  networkAlertText: {
+    flex: 1,
+  },
+  networkAlertTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    marginBottom: 2,
+  },
+  networkAlertMessage: {
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  networkAlertClose: {
+    width: 28,
+    height: 28,
+    borderRadius: 7,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginLeft: 8,
+  },
+  offlineBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    marginTop: 8,
+    marginLeft: 16,
+    gap: 4,
+  },
+  offlineBadgeText: {
+    fontSize: 9,
+    fontWeight: '500',
   },
   // Header Styles
   header: {
-    backgroundColor: '#000000',
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  headerSmall: {
-    paddingVertical: 10,
   },
   headerContent: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
-  },
-  headerContentSmall: {
-    paddingHorizontal: 15,
-  },
-  headerTitleContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
+    paddingHorizontal: 16,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   headerTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: '700',
-  },
-  headerTitleSmall: {
-    fontSize: 20,
   },
   refreshButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   // Search Bar
   searchContainer: {
-    paddingHorizontal: 20,
+    paddingHorizontal: 16,
     paddingVertical: 12,
-    backgroundColor: '#000000',
-  },
-  searchContainerSmall: {
-    paddingHorizontal: 15,
-    paddingVertical: 10,
   },
   searchInputContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#000000',
-    borderRadius: 8,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
     paddingHorizontal: 12,
   },
   searchIcon: {
@@ -672,238 +903,210 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
-    color: '#FFFFFF',
     fontSize: 14,
-    paddingVertical: 12,
-  },
-  searchInputSmall: {
-    fontSize: 13,
     paddingVertical: 10,
   },
   // Main Content
-  mainContent: {
-    flex: 1,
-  },
   scrollContent: {
-    paddingBottom: 100,
+    paddingHorizontal: 16,
   },
   resultsHeader: {
-    paddingHorizontal: 20,
-    marginBottom: 16,
+    marginBottom: 12,
   },
   resultsTitle: {
-    color: '#FFFFFF',
-    fontSize: 20,
-    fontWeight: '600',
-    marginBottom: 4,
+    fontSize: 16,
+    fontWeight: '700',
+    marginBottom: 2,
   },
   resultsSubtitle: {
-    color: '#8E8E93',
-    fontSize: 14,
+    fontSize: 12,
   },
   // Clients List
   clientsList: {
-    paddingHorizontal: 20,
-    gap: 12,
+    gap: 10,
   },
   // Client Card
   clientCard: {
-    backgroundColor: '#000000',
-    borderRadius: 12,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
-    padding: 16,
+    position: 'relative',
+  },
+  clientCardTouchable: {
+    padding: 12,
+  },
+  menuButton: {
+    position: 'absolute',
+    top: 12,
+    right: 12,
+    width: 32,
+    height: 32,
+    borderRadius: 6,
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 1,
   },
   clientCardHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    marginBottom: 12,
+    gap: 10,
+    marginBottom: 10,
   },
   clientAvatar: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     justifyContent: 'center',
     alignItems: 'center',
   },
   clientAvatarText: {
-    color: '#C3B1E1',
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '700',
   },
   clientInfo: {
     flex: 1,
   },
   clientName: {
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '600',
+    fontSize: 15,
+    fontWeight: '700',
     marginBottom: 2,
   },
   clientCompany: {
-    color: '#8E8E93',
-    fontSize: 14,
+    fontSize: 12,
     marginBottom: 2,
   },
   clientTotalAmount: {
-    color: '#10b981',
-    fontSize: 14,
+    fontSize: 12,
     fontWeight: '600',
   },
-  moreButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
   clientCardBody: {
-    gap: 8,
+    gap: 6,
   },
   contactRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+  },
+  contactLabel: {
+    fontSize: 11,
+    fontWeight: '500',
+    width: 45,
   },
   contactText: {
-    color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 11,
     flex: 1,
   },
   documentsRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#24262B',
+    paddingTop: 8,
+    marginTop: 4,
+    borderTopWidth: 0.5,
   },
   documentCount: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
   },
   documentCountText: {
-    color: '#8E8E93',
-    fontSize: 13,
+    fontSize: 11,
   },
   // Empty State
   emptyState: {
-    backgroundColor: '#000000',
-    borderRadius: 14,
-    padding: 40,
+    borderRadius: 7,
+    padding: 30,
     alignItems: 'center',
-    marginHorizontal: 20,
+    marginTop: 20,
     borderWidth: 1,
-    borderColor: '#24262B',
     borderStyle: 'dashed',
   },
   emptyStateTitle: {
-    color: '#FFFFFF',
-    fontSize: 20,
-    fontWeight: '600',
-    marginTop: 20,
-    marginBottom: 8,
+    fontSize: 16,
+    fontWeight: '700',
+    marginTop: 16,
+    marginBottom: 6,
   },
   emptyStateSubtitle: {
-    color: '#8E8E93',
-    fontSize: 14,
+    fontSize: 12,
     textAlign: 'center',
-    marginBottom: 24,
-    lineHeight: 20,
+    marginBottom: 20,
+    lineHeight: 18,
   },
   emptyStateButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 20,
-    paddingVertical: 12,
-    borderRadius: 8,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 7,
   },
   emptyStateButtonText: {
-    color: '#000000',
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
   },
   // Modal Overlay
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
+    backgroundColor: 'rgba(0, 0, 0, 0.8)',
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 20,
   },
   modalContent: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
+    borderRadius: 12,
     width: '100%',
-    maxWidth: 400,
+    maxWidth: 340,
     maxHeight: '80%',
     borderWidth: 1,
-    borderColor: '#24262B',
     overflow: 'hidden',
   },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: 20,
+    padding: 16,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   modalTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
+    fontSize: 16,
+    fontWeight: '700',
   },
   modalInfo: {
-    padding: 20,
+    padding: 16,
     alignItems: 'center',
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-    gap: 12,
+    gap: 8,
   },
   modalClientAvatar: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     justifyContent: 'center',
     alignItems: 'center',
   },
   modalClientAvatarText: {
-    color: '#C3B1E1',
     fontSize: 22,
     fontWeight: '700',
   },
   modalClientName: {
-    color: '#FFFFFF',
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: '700',
     textAlign: 'center',
   },
   modalClientCompany: {
-    color: '#8E8E93',
-    fontSize: 14,
+    fontSize: 12,
     textAlign: 'center',
   },
   modalActions: {
-    padding: 16,
+    padding: 12,
   },
   modalActionButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(36, 38, 43, 0.5)',
+    paddingVertical: 14,
+    borderBottomWidth: 0.5,
   },
   modalActionText: {
-    color: '#FFFFFF',
-    fontSize: 16,
+    fontSize: 14,
   },
 });

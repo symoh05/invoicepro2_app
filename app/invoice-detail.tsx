@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,80 +7,90 @@ import {
   TouchableOpacity,
   SafeAreaView,
   StatusBar,
-  useWindowDimensions,
-  Alert,
-  Modal,
   ActivityIndicator,
+  Alert,
   Share,
-  Platform,
-  Linking,
+  Modal,
   TextInput,
+  Linking,
   Animated,
+  RefreshControl,
+  Dimensions,
+  Platform,
 } from 'react-native';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/FontAwesome6';
-import * as Sharing from 'expo-sharing';
 import * as Print from 'expo-print';
+import * as Sharing from 'expo-sharing';
+import { useTheme } from './contexts/ThemeContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 
-// Import your existing PDF generator from services folder
-import { generateInvoiceHTML } from './services/pdfGenerator';
-
-// Supabase configuration
+const { width, height } = Dimensions.get('window');
 const SUPABASE_URL = 'https://balpwwwsmekiwtznuqnd.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_MXWTSjd8S8no2SgVip5RPw_DNhJsk6e';
 
-interface InvoiceItem {
-  id: string;
-  description: string;
-  quantity: number;
-  price: number;
-  total: number;
-}
+// Light theme shadow
+const lightShadow = {
+  ...Platform.select({
+    ios: {
+      shadowColor: '#000000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.08,
+      shadowRadius: 4,
+    },
+    android: {
+      elevation: 2,
+    },
+  }),
+};
 
-interface Invoice {
+// Global cache references
+let cachedInvoice: Invoice | null = null;
+let cachedInvoiceId: string | null = null;
+let globalInvoicesCache: Invoice[] = [];
+let isGlobalCacheLoaded = false;
+
+type InvoiceItem = {
+  id?: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+};
+
+type Invoice = {
   id: string;
   invoice_number: string;
   client_name: string;
-  client_email: string;
-  client_phone: string;
-  client_company: string;
-  client_address: string;
+  client_email?: string;
+  client_phone?: string;
+  client_address?: string;
   issue_date: string;
   due_date: string;
   items: InvoiceItem[];
   subtotal: number;
   discount: number;
-  tax: number;
   total: number;
-  notes: string;
-  terms: string[];
-  status: string;
-  payment_method?: string;
-  paid_amount?: number;
-  paid_date?: string;
+  notes?: string;
+  status: 'draft' | 'pending' | 'paid' | 'overdue';
   created_at: string;
   updated_at: string;
-}
+  quotation_id?: string;
+};
 
-// Shimmer Components
-const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number | string; height: number; style?: any; borderRadius?: number }) => {
+// Shimmer Components (keep as is)
+const ShimmerWave = ({ width, height, style, isDark }: { width: number | string; height: number; style?: any; isDark: boolean }) => {
   const shimmerAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     Animated.loop(
-      Animated.sequence([
-        Animated.timing(shimmerAnim, {
-          toValue: 1,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-        Animated.timing(shimmerAnim, {
-          toValue: 0,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-      ])
+      Animated.timing(shimmerAnim, {
+        toValue: 1,
+        duration: 1200,
+        useNativeDriver: true,
+      })
     ).start();
   }, []);
 
@@ -89,13 +99,16 @@ const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number
     outputRange: [-200, 200],
   });
 
+  const shimmerColor = isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.08)';
+  const baseColor = isDark ? '#1a1c21' : '#E5E5E5';
+
   return (
-    <View style={[{ width, height, backgroundColor: '#1a1c21', borderRadius, overflow: 'hidden' }, style]}>
+    <View style={[{ width, height, backgroundColor: baseColor, borderRadius: 7, overflow: 'hidden' }, style]}>
       <Animated.View
         style={{
           width: '100%',
           height: '100%',
-          backgroundColor: 'rgba(255, 255, 255, 0.08)',
+          backgroundColor: shimmerColor,
           transform: [{ translateX }],
         }}
       />
@@ -103,1885 +116,1282 @@ const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number
   );
 };
 
-// Shimmer Info Card
-const ShimmerInfoCard = () => (
-  <View style={[styles.infoCard, { backgroundColor: '#000000', borderColor: '#24262B' }]}>
-    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-      <ShimmerLine width={150} height={28} borderRadius={8} />
-      <ShimmerLine width={80} height={28} borderRadius={20} />
-    </View>
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 20, paddingBottom: 16, borderBottomWidth: 1, borderBottomColor: '#24262B' }}>
-      <ShimmerLine width={16} height={16} borderRadius={4} />
-      <ShimmerLine width={180} height={20} borderRadius={6} />
-    </View>
-    <View style={{ flexDirection: 'row', gap: 20, marginBottom: 20 }}>
-      <View style={{ flex: 1 }}>
-        <ShimmerLine width={40} height={12} borderRadius={4} style={{ marginBottom: 6 }} />
-        <ShimmerLine width={100} height={16} borderRadius={6} />
+const ShimmerBlock = ({ width, height, isDark, style }: { width: number | string; height: number; isDark: boolean; style?: any }) => {
+  return <ShimmerWave width={width} height={height} isDark={isDark} style={style} />;
+};
+
+const ShimmerStatusBadge = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.statusBadge, { backgroundColor: isDark ? '#1a1c21' : '#E5E5E5', borderColor: 'transparent', marginHorizontal: 16, marginTop: 16, marginBottom: 12, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, alignSelf: 'flex-start' }]}>
+    <ShimmerBlock width={12} height={12} isDark={isDark} />
+    <ShimmerBlock width={60} height={10} isDark={isDark} />
+  </View>
+);
+
+const ShimmerInvoiceInfoCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 7, borderWidth: 1 }]}>
+    <View style={styles.cardRow}>
+      <View style={styles.cardColumn}>
+        <ShimmerBlock width={60} height={9} isDark={isDark} />
+        <ShimmerBlock width={80} height={16} isDark={isDark} style={{ marginTop: 4 }} />
       </View>
-      <View style={{ flex: 1 }}>
-        <ShimmerLine width={40} height={12} borderRadius={4} style={{ marginBottom: 6 }} />
-        <ShimmerLine width={100} height={16} borderRadius={6} />
+      <View style={styles.cardColumn}>
+        <ShimmerBlock width={40} height={9} isDark={isDark} />
+        <ShimmerBlock width={70} height={16} isDark={isDark} style={{ marginTop: 4 }} />
       </View>
-    </View>
-    <View style={{ gap: 12 }}>
-      {[1, 2, 3].map((i) => (
-        <View key={i} style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-          <ShimmerLine width={100} height={16} borderRadius={4} />
-          <ShimmerLine width={120} height={18} borderRadius={4} />
-        </View>
-      ))}
-      <ShimmerLine width={80} height={24} borderRadius={12} style={{ marginTop: 4 }} />
+      <View style={styles.cardColumn}>
+        <ShimmerBlock width={50} height={9} isDark={isDark} />
+        <ShimmerBlock width={80} height={16} isDark={isDark} style={{ marginTop: 4 }} />
+      </View>
     </View>
   </View>
 );
 
-// Shimmer Section Card
-const ShimmerSectionCard = () => (
-  <View style={[styles.sectionCard, { backgroundColor: '#000000', borderColor: '#24262B' }]}>
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 16 }}>
-      <ShimmerLine width={18} height={18} borderRadius={4} />
-      <ShimmerLine width={120} height={20} borderRadius={6} />
+const ShimmerTotalAmountCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.totalCard, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 16, borderRadius: 7, borderWidth: 1 }]}>
+    <ShimmerBlock width={80} height={14} isDark={isDark} />
+    <ShimmerBlock width={120} height={24} isDark={isDark} style={{ marginTop: 4 }} />
+  </View>
+);
+
+const ShimmerClientCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 7, borderWidth: 1 }]}>
+    <View style={styles.cardHeader}>
+      <ShimmerBlock width={14} height={14} isDark={isDark} />
+      <ShimmerBlock width={100} height={12} isDark={isDark} />
     </View>
-    <ShimmerLine width="100%" height={100} borderRadius={8} />
+    <View style={styles.infoRow}>
+      <ShimmerBlock width={12} height={12} isDark={isDark} style={{ marginRight: 6 }} />
+      <ShimmerBlock width={45} height={11} isDark={isDark} style={{ marginRight: 4 }} />
+      <ShimmerBlock width={120} height={11} isDark={isDark} />
+    </View>
+    <View style={[styles.infoRow, { marginTop: 8 }]}>
+      <ShimmerBlock width={12} height={12} isDark={isDark} style={{ marginRight: 6 }} />
+      <ShimmerBlock width={45} height={11} isDark={isDark} style={{ marginRight: 4 }} />
+      <ShimmerBlock width={150} height={11} isDark={isDark} />
+    </View>
+    <View style={[styles.infoRow, { marginTop: 8 }]}>
+      <ShimmerBlock width={12} height={12} isDark={isDark} style={{ marginRight: 6 }} />
+      <ShimmerBlock width={50} height={11} isDark={isDark} style={{ marginRight: 4 }} />
+      <ShimmerBlock width={130} height={11} isDark={isDark} />
+    </View>
+  </View>
+);
+
+const ShimmerItemsCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 7, borderWidth: 1, overflow: 'hidden' }]}>
+    <View style={styles.cardHeader}>
+      <ShimmerBlock width={14} height={14} isDark={isDark} />
+      <ShimmerBlock width={80} height={12} isDark={isDark} />
+      <ShimmerBlock width={50} height={9} isDark={isDark} />
+    </View>
+    
+    <View style={[styles.tableHeader, { marginBottom: 8 }]}>
+      <ShimmerBlock width={120} height={9} isDark={isDark} />
+      <ShimmerBlock width={40} height={9} isDark={isDark} />
+      <ShimmerBlock width={60} height={9} isDark={isDark} />
+      <ShimmerBlock width={70} height={9} isDark={isDark} />
+    </View>
+    
+    {[1, 2, 3].map((i) => (
+      <View key={i} style={[styles.itemRow, { borderBottomWidth: 0, marginBottom: 12, overflow: 'hidden' }]}>
+        <View style={[styles.colItem, { overflow: 'hidden' }]}>
+          <ShimmerBlock width={150} height={12} isDark={isDark} />
+        </View>
+        <View style={[styles.colQty, { alignItems: 'center' }]}>
+          <ShimmerBlock width={30} height={12} isDark={isDark} />
+        </View>
+        <View style={[styles.colPrice, { alignItems: 'flex-end' }]}>
+          <ShimmerBlock width={70} height={12} isDark={isDark} />
+        </View>
+        <View style={[styles.colTotal, { alignItems: 'flex-end' }]}>
+          <ShimmerBlock width={80} height={12} isDark={isDark} />
+        </View>
+      </View>
+    ))}
+    
+    <View style={[styles.totalsContainer, { marginTop: 12, paddingTop: 12 }]}>
+      <View style={styles.totalRow}>
+        <ShimmerBlock width={60} height={11} isDark={isDark} />
+        <ShimmerBlock width={80} height={11} isDark={isDark} />
+      </View>
+      <View style={[styles.totalRow, { marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: isDark ? '#333333' : '#E5E5E5' }]}>
+        <ShimmerBlock width={80} height={13} isDark={isDark} />
+        <ShimmerBlock width={100} height={16} isDark={isDark} />
+      </View>
+    </View>
+  </View>
+);
+
+const ShimmerNotesCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 12, borderRadius: 7, borderWidth: 1 }]}>
+    <View style={styles.cardHeader}>
+      <ShimmerBlock width={14} height={14} isDark={isDark} />
+      <ShimmerBlock width={60} height={12} isDark={isDark} />
+    </View>
+    <ShimmerBlock width="100%" height={40} isDark={isDark} />
   </View>
 );
 
 export default function InvoiceDetailScreen() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { width } = useWindowDimensions();
-  const isSmallScreen = width < 375;
+  const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
-  const [showActionsModal, setShowActionsModal] = useState(false);
-  const [showPaymentModal, setShowPaymentModal] = useState(false);
-  const [paymentAmount, setPaymentAmount] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState('cash');
-  const [updating, setUpdating] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showMenuModal, setShowMenuModal] = useState(false);
+  const [showTemplateModal, setShowTemplateModal] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [showSuccessModal, setShowSuccessModal] = useState(false);
+  const [showUpdateSuccessModal, setShowUpdateSuccessModal] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  
+  const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  // Network state
-  const [isConnected, setIsConnected] = useState<boolean>(true);
-  const [showNetworkAlert, setShowNetworkAlert] = useState(false);
-  const [networkAlertType, setNetworkAlertType] = useState<'error' | 'success'>('error');
-  const networkAlertAnim = useRef(new Animated.Value(0)).current;
-
-  // Network status monitoring
-  useEffect(() => {
-    const unsubscribe = NetInfo.addEventListener(state => {
-      const newIsConnected = state.isConnected;
-      
-      if (newIsConnected !== isConnected) {
-        if (!newIsConnected) {
-          showNetworkMessage('error');
-        } else {
-          showNetworkMessage('success');
-          setTimeout(() => {
-            fetchInvoice();
-          }, 1500);
-        }
-      }
-      
-      setIsConnected(newIsConnected);
-    });
-
-    return () => unsubscribe();
-  }, [isConnected]);
-
-  const showNetworkMessage = (type: 'error' | 'success') => {
-    setShowNetworkAlert(true);
-    setNetworkAlertType(type);
-    
-    Animated.timing(networkAlertAnim, {
-      toValue: 1,
-      duration: 300,
-      useNativeDriver: true,
-    }).start();
-    
-    if (type === 'success') {
-      setTimeout(() => {
-        hideNetworkMessage();
-      }, 3000);
-    }
-  };
-
-  const hideNetworkMessage = () => {
-    Animated.timing(networkAlertAnim, {
-      toValue: 0,
-      duration: 300,
-      useNativeDriver: true,
-    }).start(() => {
-      setShowNetworkAlert(false);
-    });
-  };
-
-  const renderNetworkAlert = () => {
-    if (!showNetworkAlert) return null;
-
-    const isError = networkAlertType === 'error';
-    const backgroundColor = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    const borderColor = isError ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
-    const iconColor = isError ? '#ef4444' : '#10b981';
-    const iconName = isError ? 'wifi-slash' : 'wifi';
-    const title = isError ? 'No Network Connection' : 'Connection Restored';
-    const message = isError ? 'Check your internet connection' : 'Syncing with server...';
-
-    return (
-      <Animated.View 
-        style={[
-          styles.networkAlert,
-          {
-            backgroundColor,
-            borderColor,
-            opacity: networkAlertAnim,
-            transform: [{
-              translateY: networkAlertAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [-20, 0]
-              })
-            }]
-          }
-        ]}
-      >
-        <View style={styles.networkAlertContent}>
-          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}>
-            <Icon name={iconName} size={16} color={iconColor} />
-          </View>
-          <View style={styles.networkAlertText}>
-            <Text style={[styles.networkAlertTitle, { color: iconColor }]}>
-              {title}
-            </Text>
-            <Text style={styles.networkAlertMessage}>
-              {message}
-            </Text>
-          </View>
-          <TouchableOpacity 
-            onPress={hideNetworkMessage}
-            style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}
-          >
-            <Icon name="xmark" size={14} color={iconColor} />
-          </TouchableOpacity>
-        </View>
-      </Animated.View>
-    );
-  };
-
-  const fetchInvoice = async () => {
-    if (!id) return;
-    
-    const networkState = await NetInfo.fetch();
-    if (!networkState.isConnected) {
-      showNetworkMessage('error');
+  // Find invoice in global cache
+  const findInvoiceInGlobalCache = () => {
+    if (cachedInvoiceId === id && cachedInvoice) {
+      setInvoice(cachedInvoice);
       setLoading(false);
-      return;
+      return true;
     }
     
-    try {
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices?id=eq.${id}`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-        },
-      });
-
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+    if (globalInvoicesCache.length > 0) {
+      const found = globalInvoicesCache.find(inv => inv.id === id);
+      if (found) {
+        setInvoice(found);
+        cachedInvoice = found;
+        cachedInvoiceId = id;
+        setLoading(false);
+        return true;
       }
+    }
+    
+    return false;
+  };
 
+  // Load from AsyncStorage cache
+  const loadFromAsyncStorage = async () => {
+    try {
+      const cacheKey = `@cache:invoice:${id}`;
+      const cached = await AsyncStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        setInvoice(parsed);
+        cachedInvoice = parsed;
+        cachedInvoiceId = id;
+        setLoading(false);
+        console.log('✅ Loaded invoice from AsyncStorage');
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('Error loading from AsyncStorage:', error);
+      return false;
+    }
+  };
+
+  // Fetch from Supabase
+  const fetchFromSupabase = async () => {
+    try {
+      const networkState = await NetInfo.fetch();
+      if (!networkState.isConnected) {
+        console.log('📡 Offline - cannot fetch from Supabase');
+        return false;
+      }
+      
+      console.log('🌐 Fetching invoice from Supabase...');
+      
+      const response = await fetch(
+        `${SUPABASE_URL}/rest/v1/invoices?id=eq.${id}&select=*`,
+        {
+          headers: {
+            'apikey': SUPABASE_KEY,
+            'Authorization': `Bearer ${SUPABASE_KEY}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      if (!response.ok) throw new Error('Failed to fetch invoice');
+      
       const data = await response.json();
       if (data && data.length > 0) {
-        setInvoice(data[0]);
-        const remaining = data[0].total - (data[0].paid_amount || 0);
-        setPaymentAmount(remaining.toString());
+        const invoiceData = data[0];
+        let items: InvoiceItem[] = [];
+        
+        try {
+          const rawItems = typeof invoiceData.items === 'string' 
+            ? JSON.parse(invoiceData.items) 
+            : invoiceData.items;
+          
+          if (Array.isArray(rawItems)) {
+            items = rawItems.map((item, idx) => {
+              const itemName = item.name || item.description || 'Item';
+              return {
+                name: itemName,
+                quantity: Number(item.quantity) || 1,
+                unit_price: Number(item.unit_price) || Number(item.price) || 0,
+                total: Number(item.total) || (Number(item.quantity) * (Number(item.unit_price) || Number(item.price))) || 0,
+                id: item.id || idx.toString(),
+              };
+            });
+          }
+        } catch (err) {
+          console.error('Error parsing items:', err);
+        }
+        
+        const calculatedSubtotal = items.reduce((sum, item) => sum + item.total, 0);
+        const calculatedTotal = calculatedSubtotal - (Number(invoiceData.discount) || 0);
+        
+        const invoiceObj = { 
+          ...invoiceData, 
+          items,
+          subtotal: Number(invoiceData.subtotal) || calculatedSubtotal,
+          discount: Number(invoiceData.discount) || 0,
+          total: Number(invoiceData.total) || calculatedTotal,
+          status: invoiceData.status || 'draft'
+        };
+        
+        setInvoice(invoiceObj);
+        await AsyncStorage.setItem(`@cache:invoice:${id}`, JSON.stringify(invoiceObj));
+        cachedInvoice = invoiceObj;
+        cachedInvoiceId = id;
+        console.log('✅ Invoice loaded from Supabase');
+        return true;
       } else {
-        Alert.alert('Error', 'Invoice not found');
-        router.back();
+        setError('notfound');
+        return false;
       }
-    } catch (error) {
-      console.error('Error fetching invoice:', error);
-      Alert.alert('Error', 'Failed to load invoice details');
-    } finally {
-      setLoading(false);
+    } catch (err) {
+      console.error('Error fetching invoice:', err);
+      return false;
     }
+  };
+
+  // Main load function
+  const loadInvoice = async () => {
+    setLoading(true);
+    setError(null);
+    
+    // STEP 1: Try memory cache
+    const foundInMemory = findInvoiceInGlobalCache();
+    if (foundInMemory) {
+      console.log('✅ Found invoice in memory cache');
+      setLoading(false);
+      const networkState = await NetInfo.fetch();
+      if (networkState.isConnected) {
+        fetchFromSupabase();
+      }
+      return;
+    }
+    
+    // STEP 2: Try AsyncStorage
+    const foundInStorage = await loadFromAsyncStorage();
+    if (foundInStorage) {
+      console.log('✅ Found invoice in AsyncStorage');
+      setLoading(false);
+      const networkState = await NetInfo.fetch();
+      if (networkState.isConnected) {
+        fetchFromSupabase();
+      }
+      return;
+    }
+    
+    // STEP 3: Fetch from network
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      setError('offline');
+      setLoading(false);
+      return;
+    }
+    
+    await fetchFromSupabase();
+    setLoading(false);
+  };
+
+  const onRefresh = async () => {
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      Alert.alert('No Connection', 'Please check your internet connection.');
+      setRefreshing(false);
+      return;
+    }
+    setRefreshing(true);
+    await fetchFromSupabase();
+    setRefreshing(false);
   };
 
   useEffect(() => {
-    fetchInvoice();
+    if (id) {
+      loadInvoice();
+      Animated.timing(fadeAnim, {
+        toValue: 1,
+        duration: 500,
+        useNativeDriver: true,
+      }).start();
+    }
   }, [id]);
 
-  const formatCurrency = (amount: number) => {
-    return `KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`;
-  };
+  useFocusEffect(
+    useCallback(() => {
+      if (id && invoice) {
+        console.log('📍 Invoice detail focused');
+        NetInfo.fetch().then(networkState => {
+          if (networkState.isConnected) {
+            fetchFromSupabase();
+          }
+        });
+      }
+      return () => {};
+    }, [id, invoice])
+  );
 
-  const formatDate = (dateString: string) => {
-    return new Date(dateString).toLocaleDateString('en-KE', {
-      weekday: 'short',
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-    });
-  };
-
-  const getStatusColor = (status: string) => {
-    switch (status.toLowerCase()) {
-      case 'paid':
-        return { color: '#10b981', bg: 'rgba(16, 185, 129, 0.1)', text: 'Paid' };
-      case 'pending':
-        return { color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.1)', text: 'Pending' };
-      case 'overdue':
-        return { color: '#ef4444', bg: 'rgba(239, 68, 68, 0.1)', text: 'Overdue' };
-      case 'draft':
-        return { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Draft' };
-      case 'cancelled':
-        return { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Cancelled' };
-      default:
-        return { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Unknown' };
-    }
-  };
-
-  const getDaysUntilDue = () => {
-    if (!invoice) return 0;
-    const dueDate = new Date(invoice.due_date);
-    const today = new Date();
-    const diffTime = dueDate.getTime() - today.getTime();
-    return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  };
-
-  const isInvoiceOverdue = () => {
-    if (!invoice || invoice.status === 'paid') return false;
-    return getDaysUntilDue() < 0;
-  };
-
-  const prepareInvoiceDataForPDF = () => {
-    if (!invoice) return null;
-    
-    const subtotal = invoice.subtotal || invoice.items.reduce((sum, item) => sum + item.total, 0);
-    
-    return {
-      invoiceNumber: invoice.invoice_number,
-      clientName: invoice.client_name,
-      clientEmail: invoice.client_email,
-      clientPhone: invoice.client_phone,
-      clientAddress: invoice.client_address,
-      clientCompany: invoice.client_company,
-      issueDate: invoice.issue_date,
-      dueDate: invoice.due_date,
-      items: invoice.items.map(item => ({
-        description: item.description,
-        quantity: item.quantity,
-        price: item.price,
-        total: item.total,
-      })),
-      discount: invoice.discount || 0,
-      subtotal: subtotal,
-      total: invoice.total,
-      notes: invoice.notes || '',
-      terms: invoice.terms || [],
-      status: invoice.status,
-      paidAmount: invoice.paid_amount || 0,
-      paymentMethod: invoice.payment_method || '',
-    };
-  };
-
-  const handleDownloadPdf = async () => {
+  const updateInvoiceStatus = async (newStatus: Invoice['status']) => {
     if (!invoice) return;
     
     const networkState = await NetInfo.fetch();
     if (!networkState.isConnected) {
-      showNetworkMessage('error');
+      Alert.alert('No Connection', 'Please check your internet connection to update status.');
       return;
     }
     
-    setDownloadingPdf(true);
-    setShowActionsModal(false);
-    
-    try {
-      const invoiceData = prepareInvoiceDataForPDF();
-      if (!invoiceData) {
-        throw new Error('Failed to prepare invoice data');
-      }
-
-      const htmlContent = generateInvoiceHTML(invoiceData);
-      const { uri } = await Print.printToFileAsync({
-        html: htmlContent,
-        base64: false,
-      });
-
-      const fileName = `Invoice_${invoice.invoice_number.replace(/[^a-zA-Z0-9]/g, '_')}.pdf`;
-      
-      if (Platform.OS === 'web') {
-        const response = await fetch(uri);
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        window.URL.revokeObjectURL(url);
-        document.body.removeChild(a);
-        
-        Alert.alert('PDF Downloaded!', `Invoice saved as: ${fileName}`, [{ text: 'OK' }]);
-      } else {
-        const canShare = await Sharing.isAvailableAsync();
-        if (canShare) {
-          await Sharing.shareAsync(uri, {
-            mimeType: 'application/pdf',
-            dialogTitle: `Invoice ${invoice.invoice_number}`,
-            UTI: 'com.adobe.pdf',
-          });
-        } else {
-          Alert.alert('PDF Generated!', `Invoice saved to: ${uri}`, [{ text: 'OK' }]);
-        }
-      }
-    } catch (error: any) {
-      console.error('Error generating PDF:', error);
-      Alert.alert('Error', `Failed to generate PDF: ${error.message}`);
-    } finally {
-      setDownloadingPdf(false);
-    }
-  };
-
-  const handleSharePdf = async () => {
-    if (!invoice) return;
-    
-    setDownloadingPdf(true);
-    
-    try {
-      const invoiceData = prepareInvoiceDataForPDF();
-      if (!invoiceData) {
-        throw new Error('Failed to prepare invoice data');
-      }
-
-      const htmlContent = generateInvoiceHTML(invoiceData);
-      const { uri } = await Print.printToFileAsync({
-        html: htmlContent,
-        base64: false,
-      });
-
-      if (Platform.OS === 'web') {
-        const response = await fetch(uri);
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `Invoice_${invoice.invoice_number}.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        window.URL.revokeObjectURL(url);
-        document.body.removeChild(a);
-      } else {
-        const canShare = await Sharing.isAvailableAsync();
-        if (canShare) {
-          await Sharing.shareAsync(uri, {
-            mimeType: 'application/pdf',
-            dialogTitle: `Invoice ${invoice.invoice_number}`,
-            UTI: 'com.adobe.pdf',
-          });
-        } else {
-          Alert.alert('Error', 'Sharing is not available on this device');
-        }
-      }
-    } catch (error: any) {
-      console.error('Error sharing PDF:', error);
-      Alert.alert('Error', `Failed to share PDF: ${error.message}`);
-    } finally {
-      setDownloadingPdf(false);
-    }
-  };
-
-  const handlePrint = async () => {
-    if (!invoice) return;
-    
-    try {
-      const invoiceData = prepareInvoiceDataForPDF();
-      if (!invoiceData) {
-        throw new Error('Failed to prepare invoice data');
-      }
-
-      const htmlContent = generateInvoiceHTML(invoiceData);
-      
-      if (Platform.OS === 'web') {
-        const printWindow = window.open('', '_blank');
-        if (printWindow) {
-          printWindow.document.write(htmlContent);
-          printWindow.document.close();
-          printWindow.focus();
-          printWindow.print();
-          printWindow.close();
-        }
-      } else {
-        await Print.printAsync({
-          html: htmlContent,
-          orientation: 'portrait',
-        });
-      }
-    } catch (error: any) {
-      console.error('Print error:', error);
-      Alert.alert('Error', 'Failed to print invoice');
-    }
-  };
-
-  const handleAction = async (action: string) => {
-    setShowActionsModal(false);
-    
-    switch (action) {
-      case 'edit':
-        Alert.alert('Info', 'Edit feature coming soon!');
-        break;
-      case 'share':
-        await handleShare();
-        break;
-      case 'download':
-        await handleDownloadPdf();
-        break;
-      case 'duplicate':
-        await handleDuplicate();
-        break;
-      case 'delete':
-        handleDelete();
-        break;
-      case 'mark_paid':
-        setShowPaymentModal(true);
-        break;
-      case 'send_email':
-        await handleSendEmail();
-        break;
-      case 'print':
-        await handlePrint();
-        break;
-      case 'share_pdf':
-        await handleSharePdf();
-        break;
-    }
-  };
-
-  const handleShare = async () => {
-    if (!invoice) return;
-    
-    try {
-      const shareContent = {
-        title: `Invoice ${invoice.invoice_number}`,
-        message: `Invoice ${invoice.invoice_number} for ${invoice.client_name}\nAmount: ${formatCurrency(invoice.total)}\nDue: ${formatDate(invoice.due_date)}`,
-        url: `https://your-app.com/invoice/${invoice.id}`,
-      };
-      
-      if (Platform.OS === 'web') {
-        if (navigator.share) {
-          await navigator.share(shareContent);
-        } else {
-          alert(`Invoice ${invoice.invoice_number}\nClient: ${invoice.client_name}\nAmount: ${formatCurrency(invoice.total)}`);
-        }
-      } else {
-        const result = await Share.share(shareContent);
-        if (result.action === Share.sharedAction) {
-          console.log('Shared successfully');
-        }
-      }
-    } catch (error) {
-      console.error('Share error:', error);
-      Alert.alert('Error', 'Failed to share invoice');
-    }
-  };
-
-  const handleDuplicate = async () => {
-    if (!invoice) return;
-    
     Alert.alert(
-      'Duplicate Invoice',
-      'Create a copy of this invoice?',
+      'Update Status',
+      `Mark this invoice as ${newStatus.toUpperCase()}?`,
       [
         { text: 'Cancel', style: 'cancel' },
-        { 
-          text: 'Duplicate', 
+        {
+          text: 'Confirm',
           onPress: async () => {
             try {
-              const invoiceNumber = `INV-${new Date().getFullYear()}-${Math.floor(Math.random() * 1000).toString().padStart(3, '0')}`;
-              
-              const duplicateInvoice = {
-                ...invoice,
-                invoice_number: invoiceNumber,
-                status: 'draft',
-                paid_amount: 0,
-                paid_date: null,
-                issue_date: new Date().toISOString().split('T')[0],
-                due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-                created_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-              };
-              
-              delete duplicateInvoice.id;
-              
-              const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices`, {
-                method: 'POST',
+              setUpdatingStatus(true);
+              await fetch(`${SUPABASE_URL}/rest/v1/invoices?id=eq.${invoice.id}`, {
+                method: 'PATCH',
                 headers: {
                   'apikey': SUPABASE_KEY,
                   'Authorization': `Bearer ${SUPABASE_KEY}`,
                   'Content-Type': 'application/json',
-                  'Prefer': 'return=representation',
                 },
-                body: JSON.stringify(duplicateInvoice),
+                body: JSON.stringify({ status: newStatus }),
               });
-
-              if (response.ok) {
-                const newInvoice = await response.json();
-                Alert.alert(
-                  'Success', 
-                  'Invoice duplicated successfully!',
-                  [
-                    { 
-                      text: 'View Copy', 
-                      onPress: () => router.replace({ 
-                        pathname: '/invoice-detail', 
-                        params: { id: newInvoice[0]?.id } 
-                      })
-                    },
-                    { text: 'OK', style: 'default' }
-                  ]
-                );
-              } else {
-                throw new Error('Duplicate failed');
+              const updatedInvoice = { ...invoice, status: newStatus };
+              setInvoice(updatedInvoice);
+              await AsyncStorage.setItem(`@cache:invoice:${invoice.id}`, JSON.stringify(updatedInvoice));
+              if (cachedInvoiceId === invoice.id) cachedInvoice = updatedInvoice;
+              const globalIndex = globalInvoicesCache.findIndex(inv => inv.id === invoice.id);
+              if (globalIndex !== -1) {
+                globalInvoicesCache[globalIndex] = updatedInvoice;
               }
-            } catch (error: any) {
-              Alert.alert('Error', `Failed to duplicate invoice: ${error.message}`);
+              setShowUpdateSuccessModal(true);
+              setTimeout(() => setShowUpdateSuccessModal(false), 2000);
+            } catch (err) {
+              Alert.alert('Error', 'Failed to update invoice status');
+            } finally {
+              setUpdatingStatus(false);
             }
-          }
-        }
+          },
+        },
       ]
     );
   };
 
-  const handleDelete = () => {
+  const deleteInvoice = async () => {
     if (!invoice) return;
     
-    Alert.alert(
-      'Delete Invoice',
-      `Are you sure you want to delete invoice ${invoice.invoice_number}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { 
-          text: 'Delete', 
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices?id=eq.${invoice.id}`, {
-                method: 'DELETE',
-                headers: {
-                  'apikey': SUPABASE_KEY,
-                  'Authorization': `Bearer ${SUPABASE_KEY}`,
-                  'Prefer': 'return=minimal',
-                },
-              });
-
-              if (response.ok) {
-                Alert.alert('Success', 'Invoice deleted successfully!');
-                router.replace('/invoices');
-              } else {
-                throw new Error('Delete failed');
-              }
-            } catch (error: any) {
-              Alert.alert('Error', `Failed to delete invoice: ${error.message}`);
-            }
-          }
-        }
-      ]
-    );
-  };
-
-  const handleSendEmail = async () => {
-    if (!invoice) return;
-    
-    const email = invoice.client_email;
-    if (!email) {
-      Alert.alert('Error', 'Client email is required to send invoice');
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      Alert.alert('No Connection', 'Please check your internet connection to delete.');
       return;
     }
     
-    setDownloadingPdf(true);
+    setDeleting(true);
     try {
-      const invoiceData = prepareInvoiceDataForPDF();
-      if (!invoiceData) {
-        throw new Error('Failed to prepare invoice data');
-      }
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices?id=eq.${invoice.id}`, {
+        method: 'DELETE',
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+      });
 
-      const htmlContent = generateInvoiceHTML(invoiceData);
-      
-      if (Platform.OS === 'web') {
-        const { uri } = await Print.printToFileAsync({
-          html: htmlContent,
-          base64: false,
-        });
-        
-        const subject = encodeURIComponent(`Invoice ${invoice.invoice_number}`);
-        const body = encodeURIComponent(
-          `Dear ${invoice.client_name},\n\nPlease find attached invoice ${invoice.invoice_number} for ${formatCurrency(invoice.total)}.\n\nDue Date: ${formatDate(invoice.due_date)}\n\nThank you,\nYour Company`
-        );
-        
-        const mailtoUrl = `mailto:${email}?subject=${subject}&body=${body}`;
-        window.open(mailtoUrl, '_blank');
-      } else {
-        const { uri } = await Print.printToFileAsync({
-          html: htmlContent,
-          base64: false,
-        });
-
-        const subject = encodeURIComponent(`Invoice ${invoice.invoice_number}`);
-        const body = encodeURIComponent(
-          `Dear ${invoice.client_name},\n\nPlease find attached invoice ${invoice.invoice_number} for ${formatCurrency(invoice.total)}.\n\nDue Date: ${formatDate(invoice.due_date)}\n\nThank you,\nYour Company`
-        );
-        
-        const mailtoUrl = `mailto:${email}?subject=${subject}&body=${body}`;
-        
-        const canOpen = await Linking.canOpenURL(mailtoUrl);
-        if (canOpen) {
-          await Linking.openURL(mailtoUrl);
-        } else {
-          Alert.alert('Error', 'No email client available');
+      if (response.ok) {
+        await AsyncStorage.removeItem(`@cache:invoice:${invoice.id}`);
+        if (cachedInvoiceId === invoice.id) {
+          cachedInvoice = null;
+          cachedInvoiceId = null;
         }
+        const globalIndex = globalInvoicesCache.findIndex(inv => inv.id === invoice.id);
+        if (globalIndex !== -1) {
+          globalInvoicesCache.splice(globalIndex, 1);
+        }
+        
+        setShowDeleteModal(false);
+        setShowSuccessModal(true);
+        setTimeout(() => {
+          setShowSuccessModal(false);
+          router.replace('/');
+        }, 2000);
+      } else {
+        throw new Error('Failed to delete invoice');
       }
+    } catch (err) {
+      Alert.alert('Error', 'Failed to delete invoice. Please try again.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const formatCurrency = (amount: number) => {
+    const safeAmount = Number(amount) || 0;
+    return `KES ${safeAmount.toLocaleString('en-KE', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  };
+
+  const formatDate = (dateString: string) => {
+    try {
+      const date = new Date(dateString);
+      return date.toLocaleDateString('en-KE', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      });
     } catch (error) {
-      console.error('Email error:', error);
-      Alert.alert('Error', 'Failed to prepare invoice for email');
+      return dateString;
+    }
+  };
+
+  const getStatusStyle = (status: string) => {
+    const s = status.toLowerCase();
+    if (s === 'paid') return { color: colors.success, bg: `${colors.success}15`, border: colors.success, icon: 'check-circle' };
+    if (s === 'pending') return { color: colors.warning, bg: `${colors.warning}15`, border: colors.warning, icon: 'clock' };
+    if (s === 'overdue') return { color: colors.error, bg: `${colors.error}15`, border: colors.error, icon: 'exclamation-triangle' };
+    return { color: colors.textMuted, bg: 'transparent', border: colors.border, icon: 'file' };
+  };
+
+  const generateInvoiceHTML = (invoiceData: Invoice, theme: 'default' | 'modern') => {
+    const statusStyle = getStatusStyle(invoiceData.status);
+    
+    const themeColors = theme === 'default' 
+      ? { primary: '#001F3D', secondary: '#4ea8de', accent: '#001F3D' }
+      : { primary: '#000000', secondary: '#6B7280', accent: '#000000' };
+    
+    const subtotal = invoiceData.subtotal || invoiceData.items.reduce((sum, item) => sum + item.total, 0);
+    const discount = invoiceData.discount || 0;
+    const total = subtotal - discount;
+
+    const itemsHTML = invoiceData.items.map((item, index) => `
+      <tr>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: center; font-size: 13px;">${index + 1}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; font-size: 13px;">
+          <strong>${item.name}</strong>
+        </td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: center; font-size: 13px;">${item.quantity}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: right; font-size: 13px;">${formatCurrency(item.unit_price)}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: right; font-size: 13px; font-weight: bold;">${formatCurrency(item.total)}</td>
+      </tr>
+    `).join('');
+
+    return `
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Invoice #${invoiceData.invoice_number}</title>
+        <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css" rel="stylesheet">
+        <style>
+          * { margin: 0; padding: 0; box-sizing: border-box; }
+          body { font-family: Arial, sans-serif; margin: 0; padding: 40px; background-color: #f4f4f4; }
+          .container { width: 100%; max-width: 900px; background: #fff; margin: 0 auto; padding: 30px; box-shadow: 0 0 10px rgba(0, 0, 0, 0.1); position: relative; }
+          .header { position: relative; padding: 20px; margin-bottom: 20px; }
+          .header::before { content: ""; position: absolute; top: 0; left: 0; width: 70%; height: 100px; background: ${themeColors.primary}; clip-path: polygon(0 0, 100% 0, 85% 100%, 0% 100%); }
+          .header::after { content: ""; position: absolute; top: 0; right: 0; width: 60%; height: 100px; background: ${themeColors.secondary}; clip-path: polygon(15% 0, 100% 0, 100% 100%, 0 100%); }
+          .header-content { position: relative; display: flex; justify-content: space-between; align-items: center; z-index: 2; }
+          .logo { font-size: 28px; font-weight: bold; color: white; position: relative; padding-left: 20px; }
+          .company-info { text-align: right; color: white; position: relative; padding-right: 20px; font-size: 14px; line-height: 1.5; }
+          .invoice-title { background: ${themeColors.primary}; color: #fff; padding: 15px; text-align: center; font-size: 28px; font-weight: bold; margin: 20px 0; }
+          .details { display: flex; justify-content: space-between; margin-bottom: 30px; }
+          .bill-to { flex: 1; }
+          .invoice-details { flex: 1; text-align: right; }
+          .details strong { font-size: 14px; }
+          .details p { margin: 8px 0; font-size: 14px; }
+          .table-container { width: 100%; margin-bottom: 30px; overflow-x: auto; }
+          table { width: 100%; border-collapse: collapse; }
+          th { background: ${themeColors.primary}; color: #fff; padding: 14px 12px; text-align: center; font-size: 14px; font-weight: bold; border: 1px solid #ddd; }
+          td { padding: 12px; border: 1px solid #ddd; text-align: center; font-size: 13px; }
+          .total-row { font-weight: bold; background: #f9fafb; }
+          .total-section { text-align: right; margin-top: 20px; padding-top: 20px; border-top: 2px solid #ddd; }
+          .footer { position: relative; margin-top: 40px; height: 80px; display: flex; align-items: center; justify-content: space-between; color: white; font-weight: bold; padding: 0 20px; z-index: 2; overflow: hidden; }
+          .footer::before { content: ""; position: absolute; left: 0; width: 70%; height: 100%; background: ${themeColors.secondary}; clip-path: polygon(0 0, 100% 0, 85% 100%, 0% 100%); z-index: -1; }
+          .footer::after { content: ""; position: absolute; right: 0; width: 50%; height: 100%; background: ${themeColors.primary}; clip-path: polygon(15% 0, 100% 0, 100% 100%, 0 100%); z-index: -1; }
+          .footer-left, .footer-right { position: relative; font-size: 13px; padding: 0 20px; }
+          .status-badge { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 9999px; font-size: 13px; font-weight: 600; background: ${statusStyle.bg}; color: ${statusStyle.color}; border: 1px solid ${statusStyle.border}; margin-bottom: 20px; }
+          @media print { body { padding: 0; background: white; } .container { box-shadow: none; margin: 0; width: 100%; padding: 20px; } }
+        </style>
+      </head>
+      <body>
+        <div class="container">
+          <div class="header">
+            <div class="header-content">
+              <div class="logo">Aksa Genset Services</div>
+              <div class="company-info">P.O. Box 65516-00600, Nairobi <br> Phone: 0722222257 <br> Contact: Mr. Peter Kamau</div>
+            </div>
+          </div>
+          <div class="status-badge"><i class="fas fa-${statusStyle.icon}" style="font-size: 12px;"></i><span>${invoiceData.status.toUpperCase()}</span></div>
+          <div class="invoice-title">INVOICE</div>
+          <div class="details">
+            <div class="bill-to">
+              <p><strong>Bill To:</strong> ${invoiceData.client_name || 'Client Name'}</p>
+              ${invoiceData.client_email ? `<p><strong>Email:</strong> ${invoiceData.client_email}</p>` : ''}
+              ${invoiceData.client_phone ? `<p><strong>Phone:</strong> ${invoiceData.client_phone}</p>` : ''}
+              ${invoiceData.client_address ? `<p><strong>Address:</strong> ${invoiceData.client_address}</p>` : ''}
+            </div>
+            <div class="invoice-details">
+              <p><strong>Invoice No:</strong> ${invoiceData.invoice_number}</p>
+              <p><strong>Date:</strong> ${formatDate(invoiceData.issue_date)}</p>
+              <p><strong>Due Date:</strong> ${formatDate(invoiceData.due_date)}</p>
+              <p><strong>Terms:</strong> Cash / Cheque / M-PESA</p>
+            </div>
+          </div>
+          <div class="table-container">
+            <table>
+              <thead>
+                <tr><th style="width: 5%;">#</th><th style="width: 55%;">Item</th><th style="width: 10%;">Qty</th><th style="width: 15%;">Unit Price (KES)</th><th style="width: 15%;">Total (KES)</th></tr>
+              </thead>
+              <tbody>
+                ${itemsHTML}
+                ${discount > 0 ? `<tr class="total-row"><td colspan="4" style="text-align: right; font-weight: bold;">Subtotal</td><td style="text-align: right; font-weight: bold;">${formatCurrency(subtotal)}</td><tr><tr class="total-row"><td colspan="4" style="text-align: right; font-weight: bold;">Discount</td><td style="text-align: right; font-weight: bold; color: #dc2626;">- ${formatCurrency(discount)}</td></tr>` : ''}
+                <tr class="total-row"><td colspan="4" style="text-align: right; font-size: 16px; font-weight: bold;">Total Amount</td><td style="text-align: right; font-size: 18px; font-weight: bold; color: ${themeColors.secondary};">${formatCurrency(total)}</td></tr>
+              </tbody>
+            </table>
+          </div>
+          ${invoiceData.notes ? `<div class="notes-section"><div class="notes-title"><i class="fas fa-sticky-note"></i> Notes</div><div class="notes-text">${invoiceData.notes.replace(/\n/g, '<br>')}</div></div>` : ''}
+          <div class="total-section"><div class="total-row-custom"><span class="total-label">Thank you for your business!</span></div></div>
+          <div class="footer"><div class="footer-left">Contact: info@aksagensetservices.co.ke</div><div class="footer-right">Phone: 0722222257</div></div>
+        </div>
+      </body>
+      </html>
+    `;
+  };
+
+  const handleDownloadPDF = async (theme: 'default' | 'modern') => {
+    if (!invoice) return;
+    
+    setDownloadingPdf(true);
+    setShowTemplateModal(false);
+    
+    try {
+      const htmlContent = generateInvoiceHTML(invoice, theme);
+      const { uri } = await Print.printToFileAsync({ html: htmlContent });
+      await Sharing.shareAsync(uri);
+    } catch (err) {
+      Alert.alert('Error', 'Failed to generate PDF');
     } finally {
       setDownloadingPdf(false);
     }
   };
 
-  const handlePayment = async () => {
+  const shareInvoice = async () => {
     if (!invoice) return;
-    
-    const amount = parseFloat(paymentAmount);
-    if (isNaN(amount) || amount <= 0) {
-      Alert.alert('Error', 'Please enter a valid payment amount');
-      return;
-    }
-    
-    const remaining = invoice.total - (invoice.paid_amount || 0);
-    if (amount > remaining) {
-      Alert.alert('Error', `Payment amount cannot exceed remaining balance of ${formatCurrency(remaining)}`);
-      return;
-    }
-    
-    setUpdating(true);
     try {
-      const updatedPaidAmount = (invoice.paid_amount || 0) + amount;
-      const newStatus = updatedPaidAmount >= invoice.total ? 'paid' : 'pending';
-      
-      const updateData = {
-        paid_amount: updatedPaidAmount,
-        status: newStatus,
-        payment_method: paymentMethod,
-        paid_date: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices?id=eq.${invoice.id}`, {
-        method: 'PATCH',
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=representation',
-        },
-        body: JSON.stringify(updateData),
+      await Share.share({
+        message: `Invoice ${invoice.invoice_number}\nClient: ${invoice.client_name}\nTotal: ${formatCurrency(invoice.total)}\nStatus: ${invoice.status.toUpperCase()}`,
+        title: `Invoice ${invoice.invoice_number}`,
       });
-
-      if (response.ok) {
-        Alert.alert('Success', 'Payment recorded successfully!');
-        setShowPaymentModal(false);
-        fetchInvoice();
-      } else {
-        throw new Error('Payment update failed');
-      }
-    } catch (error: any) {
-      Alert.alert('Error', `Failed to record payment: ${error.message}`);
-    } finally {
-      setUpdating(false);
+    } catch (err) {
+      console.error('Error sharing:', err);
     }
   };
 
-  const renderHeader = () => (
-    <View style={[styles.header, isSmallScreen && styles.headerSmall]}>
-      <View style={styles.headerTop}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
-          <Icon name="chevron-left" size={20} color="#C3B1E1" />
-        </TouchableOpacity>
-        <TouchableOpacity 
-          style={styles.menuButton}
-          onPress={() => setShowActionsModal(true)}
-        >
-          <Icon name="ellipsis-vertical" size={20} color="#C3B1E1" />
-        </TouchableOpacity>
-      </View>
-      {!isConnected && (
-        <View style={styles.offlineBadge}>
-          <Icon name="wifi-slash" size={10} color="#ef4444" />
-          <Text style={styles.offlineBadgeText}>Offline Mode</Text>
-        </View>
-      )}
-    </View>
-  );
-
-  const renderInvoiceInfoCard = () => {
-    if (!invoice) return null;
-    
-    const isOverdue = isInvoiceOverdue();
-    const actualStatus = isOverdue ? 'overdue' : invoice.status;
-    const statusColor = getStatusColor(actualStatus);
-    const paidAmount = invoice.paid_amount || 0;
-    const remaining = invoice.total - paidAmount;
-    const paymentStatus = invoice.status === 'paid' ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Unpaid';
-
+  // Offline Error Screen
+  if (error === 'offline') {
     return (
-      <View style={[styles.infoCard, isSmallScreen && styles.infoCardSmall]}>
-        <View style={styles.invoiceHeader}>
-          <View style={styles.invoiceNumberContainer}>
-            <Icon name="hashtag" size={16} color="#C3B1E1" />
-            <Text style={[styles.invoiceNumber, isSmallScreen && styles.invoiceNumberSmall]}>
-              {invoice.invoice_number}
-            </Text>
-          </View>
-          
-          <View style={[styles.statusBadge, { backgroundColor: statusColor.bg }]}>
-            <Icon name={invoice.status === 'paid' ? 'check-circle' : 'clock'} size={12} color={statusColor.color} />
-            <Text style={[styles.statusText, { color: statusColor.color }]}>
-              {statusColor.text}
-            </Text>
-            {isOverdue && (
-              <Text style={[styles.overdueText, { color: '#ef4444' }]}> • Overdue</Text>
-            )}
-          </View>
-        </View>
-        
-        <View style={styles.clientNameContainer}>
-          <Icon name="building" size={16} color="#C3B1E1" />
-          <Text style={[styles.clientName, isSmallScreen && styles.clientNameSmall]}>
-            {invoice.client_name}
-          </Text>
-        </View>
-        
-        <View style={styles.infoGrid}>
-          <View style={styles.infoItem}>
-            <Icon name="calendar" size={12} color="#8E8E93" />
-            <Text style={styles.infoLabel}>Issued Date</Text>
-            <Text style={styles.infoValue}>{formatDate(invoice.issue_date)}</Text>
-          </View>
-          
-          <View style={styles.infoItem}>
-            <Icon name="clock" size={12} color="#8E8E93" />
-            <Text style={styles.infoLabel}>Due Date</Text>
-            <Text style={[styles.infoValue, isOverdue && styles.overdueValue]}>
-              {formatDate(invoice.due_date)}
-            </Text>
-            {isOverdue ? (
-              <Text style={styles.dueDaysOverdue}>Overdue by {Math.abs(getDaysUntilDue())} days</Text>
-            ) : invoice.status !== 'paid' && (
-              <Text style={styles.dueDays}>Due in {getDaysUntilDue()} days</Text>
-            )}
-          </View>
-        </View>
-        
-        <View style={styles.paymentSummary}>
-          <View style={styles.paymentRow}>
-            <Text style={styles.paymentLabel}>Total Amount</Text>
-            <Text style={styles.paymentValue}>{formatCurrency(invoice.total)}</Text>
-          </View>
-          
-          <View style={styles.paymentRow}>
-            <Text style={styles.paymentLabel}>Amount Paid</Text>
-            <Text style={[styles.paymentValue, { color: '#10b981' }]}>{formatCurrency(paidAmount)}</Text>
-          </View>
-          
-          <View style={styles.paymentRow}>
-            <Text style={styles.paymentLabel}>Balance Due</Text>
-            <Text style={[styles.paymentValue, { color: remaining > 0 ? '#ef4444' : '#10b981' }]}>
-              {formatCurrency(remaining)}
-            </Text>
-          </View>
-          
-          <View style={[styles.paymentStatusBadge, { 
-            backgroundColor: paymentStatus === 'Paid' ? 'rgba(16, 185, 129, 0.1)' : 
-                           paymentStatus === 'Partial' ? 'rgba(245, 158, 11, 0.1)' : 
-                           'rgba(239, 68, 68, 0.1)' 
-          }]}>
-            <Text style={{ 
-              color: paymentStatus === 'Paid' ? '#10b981' : 
-                     paymentStatus === 'Partial' ? '#f59e0b' : 
-                     '#ef4444',
-              fontSize: 12,
-              fontWeight: '600',
-            }}>
-              {paymentStatus}
-            </Text>
-          </View>
-        </View>
-      </View>
-    );
-  };
-
-  const renderClientInfo = () => {
-    if (!invoice) return null;
-    
-    return (
-      <View style={[styles.sectionCard, isSmallScreen && styles.sectionCardSmall]}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleContainer}>
-            <Icon name="building" size={18} color="#C3B1E1" />
-            <Text style={[styles.sectionTitle, isSmallScreen && styles.sectionTitleSmall]}>
-              Client Information
-            </Text>
-          </View>
-        </View>
-        
-        <View style={styles.clientInfo}>
-          <View style={styles.clientRow}>
-            <Icon name="user" size={14} color="#8E8E93" />
-            <Text style={styles.clientLabel}>Name:</Text>
-            <Text style={styles.clientValue}>{invoice.client_name}</Text>
-          </View>
-          
-          {invoice.client_company && (
-            <View style={styles.clientRow}>
-              <Icon name="building" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Company:</Text>
-              <Text style={styles.clientValue}>{invoice.client_company}</Text>
-            </View>
-          )}
-          
-          {invoice.client_email && (
-            <View style={styles.clientRow}>
-              <Icon name="envelope" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Email:</Text>
-              <Text style={styles.clientValue}>{invoice.client_email}</Text>
-            </View>
-          )}
-          
-          {invoice.client_phone && (
-            <View style={styles.clientRow}>
-              <Icon name="phone" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Phone:</Text>
-              <Text style={styles.clientValue}>{invoice.client_phone}</Text>
-            </View>
-          )}
-          
-          {invoice.client_address && (
-            <View style={styles.clientRow}>
-              <Icon name="location-dot" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Address:</Text>
-              <Text style={styles.clientValue}>{invoice.client_address}</Text>
-            </View>
-          )}
-        </View>
-      </View>
-    );
-  };
-
-  const renderItemsTable = () => {
-    if (!invoice) return null;
-    
-    return (
-      <View style={[styles.sectionCard, isSmallScreen && styles.sectionCardSmall]}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleContainer}>
-            <Icon name="list-check" size={18} color="#C3B1E1" />
-            <Text style={[styles.sectionTitle, isSmallScreen && styles.sectionTitleSmall]}>
-              Items
-            </Text>
-          </View>
-        </View>
-        
-        <View style={styles.tableHeader}>
-          <View style={[styles.tableCell, { flex: 3 }]}>
-            <Text style={styles.tableHeaderText}>Description</Text>
-          </View>
-          <View style={[styles.tableCell, { width: 60 }]}>
-            <Text style={styles.tableHeaderText}>Qty</Text>
-          </View>
-          <View style={[styles.tableCell, { width: 100 }]}>
-            <Text style={styles.tableHeaderText}>Price (KES)</Text>
-          </View>
-          <View style={[styles.tableCell, { width: 100 }]}>
-            <Text style={styles.tableHeaderText}>Total (KES)</Text>
-          </View>
-        </View>
-        
-        {invoice.items.map((item, index) => (
-          <View key={item.id || index} style={styles.tableRow}>
-            <View style={[styles.tableCell, { flex: 3 }]}>
-              <Text style={styles.itemDescription}>{item.description}</Text>
-            </View>
-            <View style={[styles.tableCell, { width: 60 }]}>
-              <Text style={styles.itemQuantity}>{item.quantity}</Text>
-            </View>
-            <View style={[styles.tableCell, { width: 100 }]}>
-              <Text style={styles.itemPrice}>{item.price.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</Text>
-            </View>
-            <View style={[styles.tableCell, { width: 100 }]}>
-              <Text style={styles.itemTotal}>{item.total.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</Text>
-            </View>
-          </View>
-        ))}
-        
-        <View style={styles.summarySection}>
-          <View style={styles.summaryRow}>
-            <Text style={styles.summaryLabel}>Subtotal</Text>
-            <Text style={styles.summaryValue}>{formatCurrency(invoice.subtotal)}</Text>
-          </View>
-          
-          {invoice.tax > 0 && (
-            <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Tax</Text>
-              <Text style={styles.summaryValue}>{formatCurrency(invoice.tax)}</Text>
-            </View>
-          )}
-          
-          {invoice.discount > 0 && (
-            <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Discount</Text>
-              <Text style={styles.summaryValue}>-{formatCurrency(invoice.discount)}</Text>
-            </View>
-          )}
-          
-          <View style={[styles.summaryRow, styles.totalRow]}>
-            <Text style={styles.totalLabel}>Total Amount</Text>
-            <Text style={styles.totalValue}>{formatCurrency(invoice.total)}</Text>
-          </View>
-        </View>
-      </View>
-    );
-  };
-
-  const renderNotesAndTerms = () => {
-    if (!invoice) return null;
-    
-    return (
-      <View style={[styles.sectionCard, isSmallScreen && styles.sectionCardSmall]}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleContainer}>
-            <Icon name="sticky-note" size={18} color="#C3B1E1" />
-            <Text style={[styles.sectionTitle, isSmallScreen && styles.sectionTitleSmall]}>
-              Notes & Terms
-            </Text>
-          </View>
-        </View>
-        
-        {invoice.notes ? (
-          <View style={styles.notesSection}>
-            <Text style={styles.notesLabel}>Notes:</Text>
-            <Text style={styles.notesText}>{invoice.notes}</Text>
-          </View>
-        ) : null}
-        
-        {invoice.terms && invoice.terms.length > 0 ? (
-          <View style={styles.termsSection}>
-            <Text style={styles.termsLabel}>Terms & Conditions:</Text>
-            {invoice.terms.map((term, index) => (
-              <View key={index} style={styles.termItem}>
-                <Text style={styles.termBullet}>•</Text>
-                <Text style={styles.termText}>{term}</Text>
-              </View>
-            ))}
-          </View>
-        ) : null}
-      </View>
-    );
-  };
-
-  const renderActionButtons = () => {
-    if (!invoice) return null;
-    
-    const paidAmount = invoice.paid_amount || 0;
-    const remaining = invoice.total - paidAmount;
-    
-    return (
-      <View style={styles.actionButtons}>
-        {invoice.status !== 'paid' && (
-          <TouchableOpacity 
-            style={[styles.payButton, isSmallScreen && styles.payButtonSmall]}
-            onPress={() => setShowPaymentModal(true)}
-          >
-            <Icon name="credit-card" size={18} color="#000000" />
-            <Text style={styles.payButtonText}>
-              {paidAmount > 0 ? `Pay ${formatCurrency(remaining)}` : `Pay ${formatCurrency(invoice.total)}`}
-            </Text>
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
           </TouchableOpacity>
-        )}
-        
-        <TouchableOpacity 
-          style={[styles.downloadButton, isSmallScreen && styles.downloadButtonSmall]}
-          onPress={handleDownloadPdf}
-          disabled={downloadingPdf}
-        >
-          {downloadingPdf ? (
-            <ActivityIndicator size="small" color="#000000" />
-          ) : (
-            <>
-              <Icon name="file-pdf" size={18} color="#000000" />
-              <Text style={styles.downloadButtonText}>
-                {Platform.OS === 'web' ? 'Download PDF' : 'Generate PDF'}
-              </Text>
-            </>
-          )}
-        </TouchableOpacity>
-      </View>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Details</Text>
+          <View style={{ width: 32 }} />
+        </View>
+        <View style={styles.errorContainer}>
+          <Icon name="wifi-slash" size={60} color={colors.warning} />
+          <Text style={[styles.errorTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', marginTop: 20 }]}>No Internet Connection</Text>
+          <Text style={[styles.errorMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', marginTop: 8 }]}>
+            Please check your internet connection and try again.
+          </Text>
+          <TouchableOpacity 
+            style={[styles.errorBackButton, { backgroundColor: colors.primary, marginTop: 24 }]} 
+            onPress={loadInvoice}
+          >
+            <Text style={[styles.errorBackButtonText, { fontFamily: 'Orbitron-Bold', fontSize: 14, color: '#FFFFFF' }]}>Try Again</Text>
+          </TouchableOpacity>
+          <TouchableOpacity 
+            style={[styles.goBackButton, { borderColor: colors.border, marginTop: 12, backgroundColor: colors.card }]} 
+            onPress={() => router.back()}
+          >
+            <Text style={[styles.goBackButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium', fontSize: 14 }]}>Go Back</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
     );
-  };
+  }
 
-  const renderActionsModal = () => (
-    <Modal
-      visible={showActionsModal}
-      transparent
-      animationType="fade"
-      onRequestClose={() => setShowActionsModal(false)}
-    >
-      <TouchableOpacity 
-        style={styles.modalOverlay}
-        activeOpacity={1}
-        onPress={() => setShowActionsModal(false)}
-      >
-        <View style={styles.modalContent}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Invoice Actions</Text>
-            <TouchableOpacity onPress={() => setShowActionsModal(false)}>
-              <Icon name="times" size={20} color="#8E8E93" />
-            </TouchableOpacity>
-          </View>
-          
-          {invoice && (
-            <View style={styles.modalInfo}>
-              <Text style={styles.modalInvoiceNumber}>{invoice.invoice_number}</Text>
-              <Text style={styles.modalClient}>{invoice.client_name}</Text>
-              <Text style={styles.modalAmount}>{formatCurrency(invoice.total)}</Text>
-            </View>
-          )}
-
-          <View style={styles.modalActions}>
-            {['edit', 'share', 'download', 'share_pdf', 'duplicate', 'mark_paid', 'send_email', 'print'].map((action) => (
-              <TouchableOpacity
-                key={action}
-                style={styles.modalActionButton}
-                onPress={() => handleAction(action)}
-                disabled={(action === 'download' || action === 'share_pdf') && downloadingPdf}
-              >
-                {(action === 'download' || action === 'share_pdf') && downloadingPdf ? (
-                  <ActivityIndicator size="small" color="#C3B1E1" />
-                ) : (
-                  <Icon 
-                    name={
-                      action === 'edit' ? 'pen-to-square' :
-                      action === 'share' ? 'share' :
-                      action === 'download' ? 'download' :
-                      action === 'share_pdf' ? 'share-from-square' :
-                      action === 'duplicate' ? 'copy' :
-                      action === 'mark_paid' ? 'credit-card' :
-                      action === 'send_email' ? 'envelope' :
-                      'print'
-                    } 
-                    size={18} 
-                    color="#C3B1E1" 
-                  />
-                )}
-                <Text style={styles.modalActionText}>
-                  {action === 'mark_paid' ? 'Mark as Paid' :
-                   action === 'send_email' ? 'Send via Email' :
-                   action === 'share_pdf' ? 'Share as PDF' :
-                   action === 'download' ? (downloadingPdf ? 'Generating...' : (Platform.OS === 'web' ? 'Download PDF' : 'Generate PDF')) :
-                   action === 'print' ? 'Print Invoice' :
-                   action.charAt(0).toUpperCase() + action.slice(1).replace('_', ' ')}
-                </Text>
-              </TouchableOpacity>
-            ))}
-            
-            <TouchableOpacity
-              style={[styles.modalActionButton, styles.deleteActionButton]}
-              onPress={() => handleAction('delete')}
-            >
-              <Icon name="trash" size={18} color="#ef4444" />
-              <Text style={[styles.modalActionText, styles.deleteActionText]}>Delete</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </TouchableOpacity>
-    </Modal>
-  );
-
-  const renderPaymentModal = () => (
-    <Modal
-      visible={showPaymentModal}
-      transparent
-      animationType="fade"
-      onRequestClose={() => setShowPaymentModal(false)}
-    >
-      <TouchableOpacity 
-        style={styles.modalOverlay}
-        activeOpacity={1}
-        onPress={() => setShowPaymentModal(false)}
-      >
-        <View style={styles.modalContent}>
-          <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Record Payment</Text>
-            <TouchableOpacity onPress={() => setShowPaymentModal(false)}>
-              <Icon name="times" size={20} color="#8E8E93" />
-            </TouchableOpacity>
-          </View>
-          
-          {invoice && (
-            <View style={styles.paymentModalContent}>
-              <Text style={styles.paymentInvoiceNumber}>{invoice.invoice_number}</Text>
-              <Text style={styles.paymentClient}>{invoice.client_name}</Text>
-              <Text style={styles.paymentTotal}>Total: {formatCurrency(invoice.total)}</Text>
-              
-              <View style={styles.paymentInfo}>
-                <Text style={styles.paymentLabel}>Payment Amount (KES)</Text>
-                <View style={styles.paymentInputContainer}>
-                  <Text style={styles.currencySymbol}>KES</Text>
-                  <TextInput
-                    style={styles.paymentInput}
-                    value={paymentAmount}
-                    onChangeText={setPaymentAmount}
-                    keyboardType="numeric"
-                    placeholder="0.00"
-                    placeholderTextColor="#8E8E93"
-                  />
-                </View>
-                
-                <Text style={styles.paymentMethodLabel}>Payment Method</Text>
-                <View style={styles.paymentMethods}>
-                  {['cash', 'mpesa', 'bank_transfer', 'card'].map((method) => (
-                    <TouchableOpacity
-                      key={method}
-                      style={[
-                        styles.paymentMethodButton,
-                        paymentMethod === method && styles.paymentMethodButtonActive
-                      ]}
-                      onPress={() => setPaymentMethod(method)}
-                    >
-                      <Text style={[
-                        styles.paymentMethodText,
-                        paymentMethod === method && styles.paymentMethodTextActive
-                      ]}>
-                        {method === 'mpesa' ? 'M-Pesa' : 
-                         method === 'bank_transfer' ? 'Bank Transfer' : 
-                         method.charAt(0).toUpperCase() + method.slice(1)}
-                      </Text>
-                    </TouchableOpacity>
-                  ))}
-                </View>
-                
-                <TouchableOpacity 
-                  style={[styles.confirmPaymentButton, updating && styles.disabledButton]}
-                  onPress={handlePayment}
-                  disabled={updating}
-                >
-                  {updating ? (
-                    <ActivityIndicator size="small" color="#000000" />
-                  ) : (
-                    <>
-                      <Icon name="check" size={18} color="#000000" />
-                      <Text style={styles.confirmPaymentText}>Confirm Payment</Text>
-                    </>
-                  )}
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-        </View>
-      </TouchableOpacity>
-    </Modal>
-  );
-
-  if (loading) {
+  // Not Found Error Screen
+  if (error === 'notfound') {
     return (
-      <SafeAreaView style={styles.container}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <View style={[styles.header, { backgroundColor: '#000000' }]}>
-          <View style={styles.headerTop}>
-            <View style={[styles.backButton, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]} />
-            <View style={[styles.menuButton, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]} />
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Details</Text>
+          <View style={{ width: 32 }} />
+        </View>
+        <View style={styles.errorContainer}>
+          <Icon name="file-invoice" size={60} color={colors.error} />
+          <Text style={[styles.errorTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', marginTop: 20 }]}>Invoice Not Found</Text>
+          <Text style={[styles.errorMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', marginTop: 8 }]}>
+            The invoice you're looking for doesn't exist or has been deleted.
+          </Text>
+          <TouchableOpacity 
+            style={[styles.errorBackButton, { backgroundColor: colors.primary, marginTop: 24 }]} 
+            onPress={() => router.back()}
+          >
+            <Text style={[styles.errorBackButtonText, { fontFamily: 'Orbitron-Bold', fontSize: 14, color: '#FFFFFF' }]}>Go Back</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // Loading state - show shimmer
+  if (loading && !invoice) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Details</Text>
+          <View style={{ width: 32 }} />
+        </View>
+        
+        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+          <ShimmerStatusBadge isDark={isDark} />
+          <ShimmerInvoiceInfoCard isDark={isDark} />
+          <ShimmerTotalAmountCard isDark={isDark} />
+          <ShimmerClientCard isDark={isDark} />
+          <ShimmerItemsCard isDark={isDark} />
+          <ShimmerNotesCard isDark={isDark} />
+          <View style={{ height: 80 }} />
+        </ScrollView>
+        
+        <View style={[styles.bottomButtons, { borderTopColor: colors.border, backgroundColor: colors.background, paddingBottom: insets.bottom + 12 }]}>
+          <View style={[styles.actionButton, { backgroundColor: colors.card, borderColor: colors.border, opacity: 0.5 }]}>
+            <Icon name="edit" size={16} color={colors.text} />
+            <Text style={[styles.actionButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Edit Invoice</Text>
+          </View>
+          <View style={[styles.actionButton, { backgroundColor: isDark ? '#FFFFFF' : '#1F2937', opacity: 0.5 }]}>
+            <Icon name="download" size={16} color={isDark ? '#1F2937' : '#FFFFFF'} />
+            <Text style={[styles.actionButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Medium' }]}>Download PDF</Text>
           </View>
         </View>
-        <ScrollView 
-          style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
-        >
-          <ShimmerInfoCard />
-          <ShimmerSectionCard />
-          <ShimmerSectionCard />
-          <ShimmerSectionCard />
-          <View style={styles.actionButtons}>
-            <ShimmerLine width="100%" height={52} borderRadius={12} />
-            <ShimmerLine width="100%" height={52} borderRadius={12} />
-          </View>
-        </ScrollView>
       </SafeAreaView>
     );
   }
 
   if (!invoice) {
     return (
-      <SafeAreaView style={[styles.container, styles.centered]}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <Icon name="file-invoice" size={60} color="#8E8E93" />
-        <Text style={styles.errorText}>Invoice not found</Text>
-        <TouchableOpacity 
-          style={styles.backButtonFull}
-          onPress={() => router.back()}
-        >
-          <Text style={styles.backButtonText}>Go Back</Text>
-        </TouchableOpacity>
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Details</Text>
+          <View style={{ width: 32 }} />
+        </View>
+        <View style={styles.errorContainer}>
+          <ActivityIndicator size="large" color={colors.primary} />
+          <Text style={[styles.errorMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', marginTop: 16 }]}>Loading...</Text>
+        </View>
       </SafeAreaView>
     );
   }
 
+  const statusStyle = getStatusStyle(invoice.status);
+
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
-      {renderNetworkAlert()}
-      {renderHeader()}
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       
-      <ScrollView 
-        style={styles.scrollView}
+      <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+        <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+          <Icon name="arrow-left" size={20} color={colors.text} />
+        </TouchableOpacity>
+        <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Details</Text>
+        <TouchableOpacity onPress={() => setShowMenuModal(true)} style={[styles.iconButton, { backgroundColor: `${colors.text}10` }]}>
+          <Icon name="bars" size={20} color={colors.text} />
+        </TouchableOpacity>
+      </View>
+
+      <Animated.ScrollView 
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={{ paddingBottom: insets.bottom + 80 }}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.text} />}
+        style={{ opacity: fadeAnim }}
       >
-        {renderInvoiceInfoCard()}
-        {renderClientInfo()}
-        {renderItemsTable()}
-        {renderNotesAndTerms()}
-        {renderActionButtons()}
-      </ScrollView>
-      
-      {renderActionsModal()}
-      {renderPaymentModal()}
+        <View style={[styles.statusBadge, { backgroundColor: statusStyle.bg, borderColor: statusStyle.border }]}>
+          <Icon name={statusStyle.icon} size={14} color={statusStyle.color} />
+          <Text style={[styles.statusBadgeText, { color: statusStyle.color, fontFamily: 'Orbitron-SemiBold' }]}>
+            {invoice.status.toUpperCase()}
+          </Text>
+          {invoice.status !== 'paid' && (
+            <TouchableOpacity 
+              style={[styles.statusAction, { backgroundColor: `${colors.success}20` }]}
+              onPress={() => updateInvoiceStatus('paid')}
+              disabled={updatingStatus}
+            >
+              <Icon name="check" size={12} color={colors.success} />
+              <Text style={[styles.statusActionText, { color: colors.success, fontFamily: 'Orbitron-SemiBold' }]}>Mark Paid</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <View style={styles.cardRow}>
+            <View style={styles.cardColumn}>
+              <Text style={[styles.cardLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Invoice Number</Text>
+              <Text style={[styles.cardValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{invoice.invoice_number}</Text>
+            </View>
+            <View style={styles.cardColumn}>
+              <Text style={[styles.cardLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Issue Date</Text>
+              <Text style={[styles.cardValue, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>{new Date(invoice.issue_date).toLocaleDateString()}</Text>
+            </View>
+            <View style={styles.cardColumn}>
+              <Text style={[styles.cardLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Due Date</Text>
+              <Text style={[styles.cardValue, { color: invoice.status === 'overdue' ? colors.error : colors.text, fontFamily: 'Orbitron-Medium' }]}>{new Date(invoice.due_date).toLocaleDateString()}</Text>
+            </View>
+          </View>
+        </View>
+
+        <View style={[styles.totalCard, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <Text style={[styles.totalLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Total Amount:</Text>
+          <Text style={[styles.totalAmount, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(invoice.total)}</Text>
+        </View>
+
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <View style={styles.cardHeader}>
+            <Icon name="user" size={16} color={colors.textMuted} />
+            <Text style={[styles.cardTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Client Information</Text>
+          </View>
+          
+          <View style={styles.infoRow}>
+            <Icon name="user" size={14} color={colors.textMuted} style={styles.infoIcon} />
+            <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Client:</Text>
+            <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{invoice.client_name}</Text>
+          </View>
+          
+          {invoice.client_email && (
+            <View style={styles.infoRow}>
+              <Icon name="envelope" size={14} color={colors.textMuted} style={styles.infoIcon} />
+              <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Email:</Text>
+              <TouchableOpacity onPress={() => Linking.openURL(`mailto:${invoice.client_email}`)}>
+                <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{invoice.client_email}</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          
+          {invoice.client_phone && (
+            <View style={styles.infoRow}>
+              <Icon name="phone" size={14} color={colors.textMuted} style={styles.infoIcon} />
+              <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Phone:</Text>
+              <TouchableOpacity onPress={() => Linking.openURL(`tel:${invoice.client_phone}`)}>
+                <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{invoice.client_phone}</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          
+          {invoice.client_address && (
+            <View style={styles.infoRow}>
+              <Icon name="location-dot" size={14} color={colors.textMuted} style={styles.infoIcon} />
+              <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Address:</Text>
+              <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{invoice.client_address}</Text>
+            </View>
+          )}
+        </View>
+
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <View style={styles.cardHeader}>
+            <Icon name="shopping-bag" size={16} color={colors.textMuted} />
+            <Text style={[styles.cardTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Order Items</Text>
+            <View style={[styles.itemCount, { backgroundColor: `${colors.textMuted}15` }]}>
+              <Text style={[styles.itemCountText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>{invoice.items.length} items</Text>
+            </View>
+          </View>
+
+          {/* Horizontal Scroll with indicator */}
+          <View>
+            <ScrollView 
+              horizontal 
+              showsHorizontalScrollIndicator={true}
+              persistentScrollbar={true}
+              contentContainerStyle={styles.itemsTableContainer}
+            >
+              <View>
+                <View style={[styles.tableHeader, { borderBottomColor: colors.border }]}>
+                  <Text style={[styles.tableHeaderText, styles.colItem, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Item</Text>
+                  <Text style={[styles.tableHeaderText, styles.colQty, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Qty</Text>
+                  <Text style={[styles.tableHeaderText, styles.colPrice, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Price (KES)</Text>
+                  <Text style={[styles.tableHeaderText, styles.colTotal, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Total (KES)</Text>
+                </View>
+
+                {invoice.items.map((item, index) => (
+                  <View key={item.id || index} style={[styles.itemRow, { borderBottomColor: colors.border }]}>
+                    <View style={styles.colItem}>
+                      <Text style={[styles.itemName, { color: colors.text, fontFamily: 'Orbitron-SemiBold' }]}>{item.name}</Text>
+                    </View>
+                    <Text style={[styles.colQty, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{item.quantity}</Text>
+                    <Text style={[styles.colPrice, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{formatCurrency(item.unit_price)}</Text>
+                    <Text style={[styles.colTotal, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(item.total)}</Text>
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
+            
+            {/* Scroll indicator hint */}
+            <View style={styles.scrollHint}>
+              <Icon name="arrows-left-right" size={12} color={colors.textMuted} />
+              <Text style={[styles.scrollHintText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Swipe horizontally to see all columns</Text>
+            </View>
+          </View>
+
+          <View style={[styles.totalsContainer, { borderTopColor: colors.border }]}>
+            <View style={styles.totalRow}>
+              <Text style={[styles.totalRowLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Subtotal</Text>
+              <Text style={[styles.totalRowValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{formatCurrency(invoice.subtotal)}</Text>
+            </View>
+            {invoice.discount > 0 && (
+              <View style={styles.totalRow}>
+                <Text style={[styles.totalRowLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Discount</Text>
+                <Text style={[styles.totalRowValue, { color: colors.error, fontFamily: 'Orbitron-Regular' }]}>-{formatCurrency(invoice.discount)}</Text>
+              </View>
+            )}
+            <View style={[styles.totalRow, styles.grandTotalRow]}>
+              <Text style={[styles.grandTotalLabel, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Grand Total</Text>
+              <Text style={[styles.grandTotalValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(invoice.total)}</Text>
+            </View>
+          </View>
+        </View>
+
+        {invoice.notes && (
+          <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={styles.cardHeader}>
+              <Icon name="note-sticky" size={16} color={colors.textMuted} />
+              <Text style={[styles.cardTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Notes</Text>
+            </View>
+            <Text style={[styles.notesText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{invoice.notes}</Text>
+          </View>
+        )}
+      </Animated.ScrollView>
+
+      {/* Fixed Bottom Buttons */}
+      <View style={[styles.bottomButtons, { borderTopColor: colors.border, backgroundColor: colors.background, paddingBottom: insets.bottom + 12 }]}>
+        <TouchableOpacity 
+          style={[styles.actionButton, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}
+          onPress={() => router.push({ pathname: '/edit-invoice', params: { id: invoice.id } })}
+        >
+          <Icon name="edit" size={16} color={colors.text} />
+          <Text style={[styles.actionButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Edit Invoice</Text>
+        </TouchableOpacity>
+        <TouchableOpacity 
+          style={[styles.actionButton, styles.primaryButton, { backgroundColor: isDark ? '#FFFFFF' : '#1F2937' }]}
+          onPress={() => setShowTemplateModal(true)}
+          disabled={downloadingPdf}
+        >
+          {downloadingPdf ? (
+            <ActivityIndicator size="small" color={isDark ? '#1F2937' : '#FFFFFF'} />
+          ) : (
+            <>
+              <Icon name="download" size={16} color={isDark ? '#1F2937' : '#FFFFFF'} />
+              <Text style={[styles.actionButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Medium' }]}>Download PDF</Text>
+            </>
+          )}
+        </TouchableOpacity>
+      </View>
+
+      {/* Modals (keep as is from original) */}
+      <Modal visible={showMenuModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowMenuModal(false)}>
+          <View style={[styles.menuModal, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              shareInvoice();
+            }}>
+              <Icon name="share-alt" size={16} color={colors.text} />
+              <Text style={[styles.menuItemText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Share Invoice</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              setShowTemplateModal(true);
+            }}>
+              <Icon name="file-pdf" size={16} color={colors.error} />
+              <Text style={[styles.menuItemText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Download PDF</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              setShowDeleteModal(true);
+            }}>
+              <Icon name="trash-alt" size={16} color={colors.error} />
+              <Text style={[styles.menuItemText, { color: colors.error, fontFamily: 'Orbitron-Medium' }]}>Delete Invoice</Text>
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={showDeleteModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowDeleteModal(false)}>
+          <View style={[styles.deleteModalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.deleteModalIcon, { backgroundColor: `${colors.error}15` }]}>
+              <Icon name="trash-alt" size={40} color={colors.error} />
+            </View>
+            <Text style={[styles.deleteModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Delete Invoice</Text>
+            <Text style={[styles.deleteModalMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              Are you sure you want to delete invoice #{invoice.invoice_number}? This action cannot be undone.
+            </Text>
+            <View style={styles.deleteModalActions}>
+              <TouchableOpacity 
+                style={[styles.deleteModalCancelButton, { borderColor: colors.border }]}
+                onPress={() => setShowDeleteModal(false)}
+              >
+                <Text style={[styles.deleteModalCancelText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity 
+                style={[styles.deleteModalConfirmButton, { backgroundColor: colors.error }]}
+                onPress={deleteInvoice}
+                disabled={deleting}
+              >
+                {deleting ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={[styles.deleteModalConfirmText, { color: '#FFFFFF', fontFamily: 'Orbitron-Bold' }]}>Delete</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={showSuccessModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1}>
+          <View style={[styles.successModalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.successModalIcon, { backgroundColor: `${colors.success}15` }]}>
+              <Icon name="check-circle" size={50} color={colors.success} />
+            </View>
+            <Text style={[styles.successModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Deleted Successfully!</Text>
+            <Text style={[styles.successModalMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              Invoice #{invoice?.invoice_number} has been permanently deleted.
+            </Text>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={showUpdateSuccessModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1}>
+          <View style={[styles.successModalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.successModalIcon, { backgroundColor: `${colors.success}15` }]}>
+              <Icon name="check-circle" size={50} color={colors.success} />
+            </View>
+            <Text style={[styles.successModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Status Updated!</Text>
+            <Text style={[styles.successModalMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              Invoice #{invoice?.invoice_number} is now {invoice?.status.toUpperCase()}.
+            </Text>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={showTemplateModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowTemplateModal(false)}>
+          <View style={[styles.modalContent, { backgroundColor: colors.card, borderColor: colors.border, width: width - 40, maxWidth: 340 }, !isDark && lightShadow]}>
+            <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
+              <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', fontSize: 16 }]}>Select PDF Template</Text>
+              <TouchableOpacity onPress={() => setShowTemplateModal(false)}>
+                <Icon name="times" size={16} color={colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+            
+            <View style={styles.templateOptions}>
+              <TouchableOpacity 
+                style={[styles.templateOption, { borderColor: colors.border, flexDirection: 'row', alignItems: 'center', padding: 12 }]}
+                onPress={() => handleDownloadPDF('default')}
+              >
+                <View style={[styles.templatePreview, { width: 40, height: 40, borderRadius: 6, backgroundColor: '#001F3D', borderColor: '#E5E7EB', alignItems: 'center', justifyContent: 'center' }]}>
+                  <View style={{ width: 20, height: 20, backgroundColor: '#4ea8de', borderRadius: 4 }} />
+                </View>
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={[styles.templateName, { color: colors.text, fontFamily: 'Orbitron-Medium', fontSize: 14 }]}>Default Template</Text>
+                  <Text style={[styles.templateDesc, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', fontSize: 11 }]}>Dark Blue & Light Blue theme</Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              </TouchableOpacity>
+              
+              <TouchableOpacity 
+                style={[styles.templateOption, { borderColor: colors.border, flexDirection: 'row', alignItems: 'center', padding: 12 }]}
+                onPress={() => handleDownloadPDF('modern')}
+              >
+                <View style={[styles.templatePreview, { width: 40, height: 40, borderRadius: 6, backgroundColor: '#000000', borderColor: '#333333', alignItems: 'center', justifyContent: 'center' }]}>
+                  <View style={{ width: 20, height: 20, backgroundColor: '#6B7280', borderRadius: 4 }} />
+                </View>
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={[styles.templateName, { color: colors.text, fontFamily: 'Orbitron-Medium', fontSize: 14 }]}>Modern Template</Text>
+                  <Text style={[styles.templateDesc, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', fontSize: 11 }]}>Black & Grey theme</Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#000000',
-  },
-  centered: {
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  errorText: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-    marginTop: 20,
-    marginBottom: 20,
-  },
-  backButtonFull: {
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 24,
-    paddingVertical: 14,
-    borderRadius: 8,
-  },
-  backButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  networkAlert: {
-    marginHorizontal: 20,
-    marginTop: 12,
-    marginBottom: 8,
-    borderRadius: 10,
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
-  networkAlertContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  networkAlertIcon: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
-  },
-  networkAlertText: {
-    flex: 1,
-  },
-  networkAlertTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    marginBottom: 2,
-  },
-  networkAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
-    fontSize: 12,
-    lineHeight: 16,
-  },
-  networkAlertClose: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginLeft: 8,
-  },
-  offlineBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginTop: 8,
-    gap: 4,
-  },
-  offlineBadgeText: {
-    color: '#ef4444',
-    fontSize: 10,
-    fontWeight: '600',
-  },
+  container: { flex: 1 },
   header: {
-    backgroundColor: '#000000',
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  headerSmall: {
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 12,
-  },
-  headerTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  menuButton: {
+  headerTitle: { fontSize: 18, fontWeight: '600' },
+  iconButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  scrollView: {
-    flex: 1,
-  },
-  scrollContent: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 100,
-    gap: 16,
-  },
-  infoCard: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: '#24262B',
-  },
-  infoCardSmall: {
-    padding: 16,
-  },
-  invoiceHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  invoiceNumberContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  invoiceNumber: {
-    color: '#C3B1E1',
-    fontSize: 24,
-    fontWeight: '700',
-  },
-  invoiceNumberSmall: {
-    fontSize: 20,
-  },
+  scrollContent: { paddingBottom: 0 },
   statusBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
     gap: 6,
-  },
-  statusText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  overdueText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  clientNameContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 20,
-    paddingBottom: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  clientName: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  clientNameSmall: {
-    fontSize: 16,
-  },
-  infoGrid: {
-    flexDirection: 'row',
-    gap: 20,
-    marginBottom: 20,
-  },
-  infoItem: {
-    flex: 1,
-  },
-  infoLabel: {
-    color: '#8E8E93',
-    fontSize: 11,
-    marginTop: 6,
-    marginBottom: 4,
-  },
-  infoValue: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  overdueValue: {
-    color: '#ef4444',
-  },
-  dueDays: {
-    color: '#f59e0b',
-    fontSize: 11,
-    marginTop: 4,
-  },
-  dueDaysOverdue: {
-    color: '#ef4444',
-    fontSize: 11,
-    marginTop: 4,
-  },
-  paymentSummary: {
-    gap: 12,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: '#24262B',
-  },
-  paymentRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  paymentLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-  },
-  paymentValue: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  paymentStatusBadge: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: 12,
+    marginHorizontal: 16,
+    marginTop: 16,
+    marginBottom: 12,
+    paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 12,
-    marginTop: 4,
-  },
-  sectionCard: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
-    padding: 20,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
+    alignSelf: 'flex-start',
   },
-  sectionCardSmall: {
+  statusBadgeText: { fontSize: 11, fontWeight: '600', letterSpacing: 0.5 },
+  statusAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginLeft: 8,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  statusActionText: { fontSize: 10, fontWeight: '600' },
+  card: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    padding: 14,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  cardRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  cardColumn: { flex: 1 },
+  cardLabel: { fontSize: 10, marginBottom: 4 },
+  cardValue: { fontSize: 14, fontWeight: '500' },
+  cardHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 12 },
+  cardTitle: { fontSize: 14, fontWeight: '600', flex: 1 },
+  totalCard: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginHorizontal: 16,
+    marginBottom: 12,
     padding: 16,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  sectionHeader: {
+  totalLabel: { fontSize: 14, fontWeight: '500' },
+  totalAmount: { fontSize: 22, fontWeight: '700' },
+  infoRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
+  infoIcon: { width: 16, marginRight: 6 },
+  infoLabel: { fontSize: 12, fontWeight: '500', width: 55, marginRight: 4 },
+  infoValue: { fontSize: 12, flex: 1 },
+  itemCount: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
+  itemCountText: { fontSize: 10, fontWeight: '500' },
+  itemsTableContainer: { minWidth: 450 },
+  tableHeader: { flexDirection: 'row', paddingBottom: 8, marginBottom: 8, borderBottomWidth: 1 },
+  tableHeaderText: { fontSize: 10, fontWeight: '600' },
+  itemRow: { flexDirection: 'row', paddingVertical: 10, borderBottomWidth: 0.5 },
+  colItem: { width: 200, paddingRight: 10 },
+  colQty: { width: 50, textAlign: 'center' },
+  colPrice: { width: 100, textAlign: 'right', paddingRight: 10 },
+  colTotal: { width: 100, textAlign: 'right' },
+  itemName: { fontSize: 13, fontWeight: '600', marginBottom: 2 },
+  totalsContainer: { marginTop: 12, paddingTop: 12, borderTopWidth: 1 },
+  totalRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
+  totalRowLabel: { fontSize: 12 },
+  totalRowValue: { fontSize: 12 },
+  grandTotalRow: { marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#E5E7EB' },
+  grandTotalLabel: { fontSize: 14, fontWeight: '700' },
+  grandTotalValue: { fontSize: 18, fontWeight: '700' },
+  notesText: { fontSize: 12, lineHeight: 18 },
+  bottomButtons: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  sectionTitleContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  sectionTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  sectionTitleSmall: {
-    fontSize: 16,
-  },
-  clientInfo: {
-    gap: 12,
-  },
-  clientRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  clientLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    width: 80,
-  },
-  clientValue: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    flex: 1,
-    lineHeight: 20,
-  },
-  tableHeader: {
-    flexDirection: 'row',
-    paddingBottom: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-    marginBottom: 10,
-  },
-  tableCell: {
     justifyContent: 'center',
-  },
-  tableHeaderText: {
-    color: '#C3B1E1',
-    fontSize: 11,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-  },
-  tableRow: {
-    flexDirection: 'row',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  itemDescription: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  itemQuantity: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    textAlign: 'center',
-  },
-  itemPrice: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    textAlign: 'right',
-  },
-  itemTotal: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '600',
-    textAlign: 'right',
-  },
-  summarySection: {
-    marginTop: 20,
-    paddingTop: 20,
-    borderTopWidth: 1,
-    borderTopColor: '#24262B',
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  summaryLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-  },
-  summaryValue: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  totalRow: {
-    marginTop: 12,
+    gap: 12,
+    paddingHorizontal: 16,
     paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: '#475569',
   },
-  totalLabel: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  totalValue: {
-    color: '#10b981',
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  notesSection: {
-    marginBottom: 20,
-  },
-  notesLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  notesText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  termsSection: {
-    marginTop: 20,
-  },
-  termsLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 12,
-  },
-  termItem: {
-    flexDirection: 'row',
-    marginBottom: 8,
-  },
-  termBullet: {
-    color: '#C3B1E1',
-    fontSize: 16,
-    marginRight: 10,
-  },
-  termText: {
-    color: '#FFFFFF',
-    fontSize: 13,
+  actionButton: {
     flex: 1,
-    lineHeight: 20,
-  },
-  actionButtons: {
-    gap: 12,
-    marginBottom: 20,
-  },
-  payButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
-    backgroundColor: '#10b981',
-    paddingHorizontal: 24,
-    paddingVertical: 16,
-    borderRadius: 12,
+    gap: 6,
+    paddingVertical: 12,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  payButtonSmall: {
-    paddingVertical: 14,
-  },
-  payButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  downloadButton: {
+  primaryButton: { borderWidth: 0 },
+  actionButtonText: { fontSize: 13, fontWeight: '500' },
+  errorContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  errorTitle: { fontSize: 20, fontWeight: '700', textAlign: 'center' },
+  errorMessage: { fontSize: 14, textAlign: 'center', paddingHorizontal: 20 },
+  errorBackButton: { paddingHorizontal: 24, paddingVertical: 12, borderRadius: 7 },
+  errorBackButtonText: { fontSize: 14, fontWeight: '600' },
+  goBackButton: { paddingHorizontal: 24, paddingVertical: 12, borderRadius: 7, borderWidth: 1 },
+  goBackButtonText: { fontSize: 14, fontWeight: '500' },
+  scrollHint: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 24,
-    paddingVertical: 16,
-    borderRadius: 12,
+    gap: 8,
+    marginTop: 12,
+    paddingVertical: 8,
   },
-  downloadButtonSmall: {
-    paddingVertical: 14,
-  },
-  downloadButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
+  scrollHintText: {
+    fontSize: 11,
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
+    backgroundColor: 'rgba(0,0,0,0.8)',
     justifyContent: 'center',
     alignItems: 'center',
+    padding: 20,
   },
-  modalContent: {
-    backgroundColor: '#15171C',
-    borderRadius: 16,
-    width: '85%',
-    maxWidth: 400,
+  menuModal: {
+    position: 'absolute',
+    top: 100,
+    right: 16,
+    width: 180,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
     overflow: 'hidden',
   },
+  menuItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+    borderBottomWidth: 0.5,
+  },
+  menuItemText: { fontSize: 13, fontWeight: '500' },
+  modalContent: { borderRadius: 12, borderWidth: 1, overflow: 'hidden' },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: 20,
+    padding: 14,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
-  modalTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  modalInfo: {
-    padding: 20,
-    alignItems: 'center',
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-    gap: 8,
-  },
-  modalInvoiceNumber: {
-    color: '#C3B1E1',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  modalClient: {
-    color: '#FFFFFF',
-    fontSize: 14,
-  },
-  modalAmount: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  modalActions: {
-    padding: 16,
-  },
-  modalActionButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(36, 38, 43, 0.5)',
-  },
-  deleteActionButton: {
-    borderBottomWidth: 0,
-    marginTop: 4,
-  },
-  modalActionText: {
-    color: '#FFFFFF',
-    fontSize: 16,
-  },
-  deleteActionText: {
-    color: '#ef4444',
-  },
-  paymentModalContent: {
-    padding: 20,
-    alignItems: 'center',
-  },
-  paymentInvoiceNumber: {
-    color: '#C3B1E1',
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 4,
-  },
-  paymentClient: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  paymentTotal: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-    marginBottom: 20,
-  },
-  paymentInfo: {
-    width: '100%',
-  },
-  paymentLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  paymentInputContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#0A0A0B',
-    borderRadius: 10,
+  modalTitle: { fontSize: 14, fontWeight: '600' },
+  templateOptions: { padding: 12, gap: 8 },
+  templateOption: { borderRadius: 8, borderWidth: 1 },
+  templatePreview: { width: 40, height: 40, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
+  templateName: { fontSize: 14, fontWeight: '600' },
+  templateDesc: { fontSize: 11 },
+  deleteModalContent: {
+    width: width - 40,
+    maxWidth: 340,
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#24262B',
-    marginBottom: 20,
+    padding: 24,
+    alignItems: 'center',
   },
-  currencySymbol: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-    paddingHorizontal: 14,
-  },
-  paymentInput: {
-    flex: 1,
-    color: '#FFFFFF',
-    fontSize: 20,
-    paddingVertical: 14,
-  },
-  paymentMethodLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 12,
-  },
-  paymentMethods: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 10,
-    marginBottom: 24,
-  },
-  paymentMethodButton: {
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 8,
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
-    borderWidth: 1,
-    borderColor: '#24262B',
-  },
-  paymentMethodButtonActive: {
-    backgroundColor: 'rgba(195, 177, 225, 0.2)',
-    borderColor: '#C3B1E1',
-  },
-  paymentMethodText: {
-    color: '#8E8E93',
-    fontSize: 14,
-  },
-  paymentMethodTextActive: {
-    color: '#C3B1E1',
-    fontWeight: '600',
-  },
-  confirmPaymentButton: {
-    flexDirection: 'row',
+  deleteModalIcon: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
-    backgroundColor: '#10b981',
-    paddingHorizontal: 24,
-    paddingVertical: 16,
-    borderRadius: 10,
+    marginBottom: 20,
   },
-  disabledButton: {
-    opacity: 0.7,
+  deleteModalTitle: { fontSize: 20, fontWeight: '700', marginBottom: 12 },
+  deleteModalMessage: { fontSize: 14, textAlign: 'center', lineHeight: 20, marginBottom: 24 },
+  deleteModalActions: { flexDirection: 'row', gap: 12, width: '100%' },
+  deleteModalCancelButton: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: 'center',
   },
-  confirmPaymentText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
+  deleteModalCancelText: { fontSize: 14, fontWeight: '600' },
+  deleteModalConfirmButton: { flex: 1, paddingVertical: 12, borderRadius: 8, alignItems: 'center' },
+  deleteModalConfirmText: { fontSize: 14, fontWeight: '700' },
+  successModalContent: {
+    width: width - 40,
+    maxWidth: 340,
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 24,
+    alignItems: 'center',
   },
+  successModalIcon: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 20,
+  },
+  successModalTitle: { fontSize: 18, fontWeight: '700', marginBottom: 12, textAlign: 'center' },
+  successModalMessage: { fontSize: 14, textAlign: 'center', lineHeight: 20 },
 });

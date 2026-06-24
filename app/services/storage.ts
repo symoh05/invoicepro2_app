@@ -79,9 +79,10 @@ export const formatCurrency = (amount: number): string => {
   })}`;
 };
 
-// Storage Service
+// Storage Service Class
 class StorageService {
-  // Clients
+  // ==================== CLIENTS ====================
+  
   async saveClient(client: Omit<Client, 'id' | 'createdAt'>): Promise<Client> {
     try {
       const clients = await this.getClients();
@@ -103,10 +104,43 @@ class StorageService {
   async getClients(): Promise<Client[]> {
     try {
       const data = await AsyncStorage.getItem(STORAGE_KEYS.CLIENTS);
-      return data ? JSON.parse(data) : [];
+      const clients = data ? JSON.parse(data) : [];
+      
+      // Convert date strings back to Date objects
+      return clients.map((client: any) => ({
+        ...client,
+        createdAt: new Date(client.createdAt),
+      }));
     } catch (error) {
       console.error('Error getting clients:', error);
       return [];
+    }
+  }
+
+  async getClientById(id: string): Promise<Client | null> {
+    try {
+      const clients = await this.getClients();
+      return clients.find(client => client.id === id) || null;
+    } catch (error) {
+      console.error('Error getting client by id:', error);
+      return null;
+    }
+  }
+
+  async updateClient(id: string, updates: Partial<Client>): Promise<Client | null> {
+    try {
+      const clients = await this.getClients();
+      const index = clients.findIndex(client => client.id === id);
+      
+      if (index !== -1) {
+        clients[index] = { ...clients[index], ...updates };
+        await AsyncStorage.setItem(STORAGE_KEYS.CLIENTS, JSON.stringify(clients));
+        return clients[index];
+      }
+      return null;
+    } catch (error) {
+      console.error('Error updating client:', error);
+      throw error;
     }
   }
 
@@ -121,7 +155,8 @@ class StorageService {
     }
   }
 
-  // Invoices
+  // ==================== INVOICES ====================
+  
   async getNextInvoiceNumber(): Promise<string> {
     try {
       const nextNumber = await AsyncStorage.getItem(STORAGE_KEYS.NEXT_INVOICE_NUMBER);
@@ -176,6 +211,33 @@ class StorageService {
     }
   }
 
+  async getInvoiceById(id: string): Promise<Invoice | null> {
+    try {
+      const invoices = await this.getInvoices();
+      return invoices.find(invoice => invoice.id === id) || null;
+    } catch (error) {
+      console.error('Error getting invoice by id:', error);
+      return null;
+    }
+  }
+
+  async updateInvoice(id: string, updates: Partial<Invoice>): Promise<Invoice | null> {
+    try {
+      const invoices = await this.getInvoices();
+      const index = invoices.findIndex(invoice => invoice.id === id);
+      
+      if (index !== -1) {
+        invoices[index] = { ...invoices[index], ...updates, updatedAt: new Date() };
+        await AsyncStorage.setItem(STORAGE_KEYS.INVOICES, JSON.stringify(invoices));
+        return invoices[index];
+      }
+      return null;
+    } catch (error) {
+      console.error('Error updating invoice:', error);
+      throw error;
+    }
+  }
+
   async updateInvoiceStatus(id: string, status: Invoice['status']): Promise<void> {
     try {
       const invoices = await this.getInvoices();
@@ -203,7 +265,8 @@ class StorageService {
     }
   }
 
-  // Quotations
+  // ==================== QUOTATIONS ====================
+  
   async getNextQuotationNumber(): Promise<string> {
     try {
       const nextNumber = await AsyncStorage.getItem(STORAGE_KEYS.NEXT_QUOTATION_NUMBER);
@@ -258,6 +321,33 @@ class StorageService {
     }
   }
 
+  async getQuotationById(id: string): Promise<Quotation | null> {
+    try {
+      const quotations = await this.getQuotations();
+      return quotations.find(quotation => quotation.id === id) || null;
+    } catch (error) {
+      console.error('Error getting quotation by id:', error);
+      return null;
+    }
+  }
+
+  async updateQuotation(id: string, updates: Partial<Quotation>): Promise<Quotation | null> {
+    try {
+      const quotations = await this.getQuotations();
+      const index = quotations.findIndex(quotation => quotation.id === id);
+      
+      if (index !== -1) {
+        quotations[index] = { ...quotations[index], ...updates, updatedAt: new Date() };
+        await AsyncStorage.setItem(STORAGE_KEYS.QUOTATIONS, JSON.stringify(quotations));
+        return quotations[index];
+      }
+      return null;
+    } catch (error) {
+      console.error('Error updating quotation:', error);
+      throw error;
+    }
+  }
+
   async updateQuotationStatus(id: string, status: Quotation['status']): Promise<void> {
     try {
       const quotations = await this.getQuotations();
@@ -285,7 +375,8 @@ class StorageService {
     }
   }
 
-  // Statistics
+  // ==================== STATISTICS ====================
+  
   async getDashboardStats() {
     const invoices = await this.getInvoices();
     const quotations = await this.getQuotations();
@@ -303,7 +394,7 @@ class StorageService {
     
     // Filter pending invoices
     const pendingInvoices = invoices.filter(invoice => 
-      invoice.status === 'pending'
+      invoice.status === 'pending' || invoice.status === 'overdue'
     );
     
     // Calculate total revenue for current month
@@ -322,7 +413,8 @@ class StorageService {
     };
   }
 
-  // Clear all data (for debugging)
+  // ==================== UTILITIES ====================
+  
   async clearAllData(): Promise<void> {
     try {
       await AsyncStorage.multiRemove([
@@ -338,6 +430,54 @@ class StorageService {
       throw error;
     }
   }
+
+  async exportData(): Promise<string> {
+    try {
+      const [clients, invoices, quotations] = await Promise.all([
+        this.getClients(),
+        this.getInvoices(),
+        this.getQuotations(),
+      ]);
+      
+      const exportData = {
+        clients,
+        invoices,
+        quotations,
+        exportDate: new Date().toISOString(),
+        version: '1.0.0',
+      };
+      
+      return JSON.stringify(exportData, null, 2);
+    } catch (error) {
+      console.error('Error exporting data:', error);
+      throw error;
+    }
+  }
+
+  async importData(jsonData: string): Promise<boolean> {
+    try {
+      const data = JSON.parse(jsonData);
+      
+      if (data.clients) {
+        await AsyncStorage.setItem(STORAGE_KEYS.CLIENTS, JSON.stringify(data.clients));
+      }
+      if (data.invoices) {
+        await AsyncStorage.setItem(STORAGE_KEYS.INVOICES, JSON.stringify(data.invoices));
+      }
+      if (data.quotations) {
+        await AsyncStorage.setItem(STORAGE_KEYS.QUOTATIONS, JSON.stringify(data.quotations));
+      }
+      
+      return true;
+    } catch (error) {
+      console.error('Error importing data:', error);
+      return false;
+    }
+  }
 }
 
+// Create and export a singleton instance
 export const storage = new StorageService();
+
+// Default export for easier importing
+export default storage;

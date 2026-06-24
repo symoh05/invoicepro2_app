@@ -15,11 +15,13 @@ import {
   Animated,
   ActivityIndicator,
   Platform,
+  KeyboardAvoidingView,
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/FontAwesome6';
 import NetInfo from '@react-native-community/netinfo';
+import { useTheme } from './contexts/ThemeContext';
 
 // Supabase configuration
 const SUPABASE_URL = 'https://balpwwwsmekiwtznuqnd.supabase.co';
@@ -27,9 +29,9 @@ const SUPABASE_KEY = 'sb_publishable_MXWTSjd8S8no2SgVip5RPw_DNhJsk6e';
 
 interface InvoiceItem {
   id: string;
-  description: string;
+  name: string;
   quantity: number;
-  price: number;
+  unit_price: number;
   total: number;
 }
 
@@ -38,14 +40,12 @@ interface Client {
   name: string;
   email: string;
   phone: string;
-  company: string;
   address: string;
 }
 
 interface Product {
   id: string;
   name: string;
-  description: string;
   price: number;
 }
 
@@ -54,20 +54,20 @@ export default function CreateInvoiceScreen() {
   const { width } = useWindowDimensions();
   const isSmallScreen = width < 375;
   const insets = useSafeAreaInsets();
+  const { colors, isDark } = useTheme();
   
   // Form state
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [clientName, setClientName] = useState('');
   const [clientEmail, setClientEmail] = useState('');
   const [clientPhone, setClientPhone] = useState('');
-  const [clientCompany, setClientCompany] = useState('');
   const [clientAddress, setClientAddress] = useState('');
   
   const [issueDate, setIssueDate] = useState(new Date());
   const [dueDate, setDueDate] = useState(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
   
   const [items, setItems] = useState<InvoiceItem[]>([
-    { id: '1', description: '', quantity: 1, price: 0, total: 0 }
+    { id: '1', name: '', quantity: 1, unit_price: 0, total: 0 }
   ]);
   const [subtotal, setSubtotal] = useState(0);
   const [discount, setDiscount] = useState(0);
@@ -103,22 +103,20 @@ export default function CreateInvoiceScreen() {
     setClientName('');
     setClientEmail('');
     setClientPhone('');
-    setClientCompany('');
     setClientAddress('');
     setIssueDate(new Date());
     setDueDate(new Date(Date.now() + 30 * 24 * 60 * 60 * 1000));
-    setItems([{ id: Date.now().toString(), description: '', quantity: 1, price: 0, total: 0 }]);
+    setItems([{ id: Date.now().toString(), name: '', quantity: 1, unit_price: 0, total: 0 }]);
     setDiscount(0);
     setNotes('');
   };
 
   // Generate new invoice number
   const generateNewInvoiceNumber = () => {
-    const prefix = 'INV';
     const year = new Date().getFullYear().toString().slice(-2);
     const month = (new Date().getMonth() + 1).toString().padStart(2, '0');
     const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-    setInvoiceNumber(`${prefix}-${year}${month}-${random}`);
+    setInvoiceNumber(`INV-${year}${month}-${random}`);
   };
 
   // Reset form when screen comes into focus
@@ -211,7 +209,7 @@ export default function CreateInvoiceScreen() {
         },
       });
 
-      const quotationsResponse = await fetch(`${SUPABASE_URL}/rest/v1/quotations?select=client_name,client_email,client_phone,client_company,client_address&limit=50`, {
+      const quotationsResponse = await fetch(`${SUPABASE_URL}/rest/v1/quotations?select=client_name,client_email,client_phone,client_address&limit=50`, {
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -233,7 +231,6 @@ export default function CreateInvoiceScreen() {
                 name: item.client_name,
                 email: item.client_email || '',
                 phone: item.client_phone || '',
-                company: '',
                 address: item.client_address || '',
               });
             }
@@ -249,14 +246,8 @@ export default function CreateInvoiceScreen() {
                 name: item.client_name,
                 email: item.client_email || '',
                 phone: item.client_phone || '',
-                company: item.client_company || '',
                 address: item.client_address || '',
               });
-            } else {
-              const client = clientsMap.get(clientKey)!;
-              if (item.client_company && !client.company) {
-                client.company = item.client_company;
-              }
             }
           }
         });
@@ -267,9 +258,6 @@ export default function CreateInvoiceScreen() {
       }
     } catch (error) {
       console.error('Error fetching clients:', error);
-      if (!isConnected) {
-        showNetworkMessage('error');
-      }
     }
   };
 
@@ -281,7 +269,7 @@ export default function CreateInvoiceScreen() {
     }
 
     try {
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/products?select=id,name,description,price&order=name`, {
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/products?select=id,name,price&order=name`, {
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -294,9 +282,6 @@ export default function CreateInvoiceScreen() {
       }
     } catch (error) {
       console.error('Error fetching products:', error);
-      if (!isConnected) {
-        showNetworkMessage('error');
-      }
     }
   };
 
@@ -345,6 +330,10 @@ export default function CreateInvoiceScreen() {
     for (let day = 1; day <= daysInMonth; day++) {
       days.push(new Date(year, month, day));
     }
+    const remainingCells = 42 - days.length;
+    for (let i = 0; i < remainingCells; i++) {
+      days.push(null);
+    }
     return days;
   };
 
@@ -362,8 +351,7 @@ export default function CreateInvoiceScreen() {
       const query = clientSearchQuery.toLowerCase();
       const filtered = clients.filter(client =>
         client.name.toLowerCase().includes(query) ||
-        client.email.toLowerCase().includes(query) ||
-        client.company.toLowerCase().includes(query)
+        client.email.toLowerCase().includes(query)
       );
       setFilteredClients(filtered);
     }
@@ -373,9 +361,9 @@ export default function CreateInvoiceScreen() {
   const addItem = () => {
     const newItem: InvoiceItem = {
       id: Date.now().toString(),
-      description: '',
+      name: '',
       quantity: 1,
-      price: 0,
+      unit_price: 0,
       total: 0,
     };
     setItems([...items, newItem]);
@@ -391,8 +379,8 @@ export default function CreateInvoiceScreen() {
     const updatedItems = items.map(item => {
       if (item.id === id) {
         const updatedItem = { ...item, [field]: value };
-        if (field === 'quantity' || field === 'price') {
-          updatedItem.total = updatedItem.quantity * updatedItem.price;
+        if (field === 'quantity' || field === 'unit_price') {
+          updatedItem.total = updatedItem.quantity * updatedItem.unit_price;
         }
         return updatedItem;
       }
@@ -407,8 +395,8 @@ export default function CreateInvoiceScreen() {
       const updatedItems = [...items];
       updatedItems[selectedItemIndex] = {
         ...updatedItems[selectedItemIndex],
-        description: product.name,
-        price: product.price,
+        name: product.name,
+        unit_price: product.price,
         total: updatedItems[selectedItemIndex].quantity * product.price,
       };
       setItems(updatedItems);
@@ -422,7 +410,6 @@ export default function CreateInvoiceScreen() {
     setClientName(client.name);
     setClientEmail(client.email);
     setClientPhone(client.phone);
-    setClientCompany(client.company);
     setClientAddress(client.address);
     setShowClientSearch(false);
     setClientSearchQuery('');
@@ -442,7 +429,7 @@ export default function CreateInvoiceScreen() {
     }
 
     const hasInvalidItems = items.some(item => 
-      !item.description.trim() || item.quantity <= 0 || item.price < 0
+      !item.name.trim() || item.quantity <= 0 || item.unit_price < 0
     );
     
     if (hasInvalidItems) {
@@ -461,9 +448,9 @@ export default function CreateInvoiceScreen() {
         issue_date: issueDate.toISOString().split('T')[0],
         due_date: dueDate.toISOString().split('T')[0],
         items: items.map(item => ({
-          description: item.description,
+          name: item.name,
           quantity: item.quantity,
-          price: item.price,
+          unit_price: item.unit_price,
           total: item.total,
         })),
         subtotal: subtotal,
@@ -516,9 +503,9 @@ export default function CreateInvoiceScreen() {
     if (!showNetworkAlert) return null;
 
     const isError = networkAlertType === 'error';
-    const backgroundColor = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    const borderColor = isError ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
-    const iconColor = isError ? '#ef4444' : '#10b981';
+    const backgroundColor = isError ? `${colors.error}15` : `${colors.success}15`;
+    const borderColor = isError ? `${colors.error}30` : `${colors.success}30`;
+    const iconColor = isError ? colors.error : colors.success;
     const iconName = isError ? 'wifi-slash' : 'wifi';
     const title = isError ? 'No Network Connection' : 'Connection Restored';
     const message = isError ? 'Check your internet connection' : 'Back online';
@@ -545,10 +532,10 @@ export default function CreateInvoiceScreen() {
             <Icon name={iconName} size={16} color={iconColor} />
           </View>
           <View style={styles.networkAlertText}>
-            <Text style={[styles.networkAlertTitle, { color: iconColor }]}>
+            <Text style={[styles.networkAlertTitle, { color: iconColor, fontFamily: 'Orbitron-Bold' }]}>
               {title}
             </Text>
-            <Text style={styles.networkAlertMessage}>
+            <Text style={[styles.networkAlertMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
               {message}
             </Text>
           </View>
@@ -563,9 +550,411 @@ export default function CreateInvoiceScreen() {
     );
   };
 
+  const renderHeader = () => (
+    <View style={[styles.header, { backgroundColor: colors.background, borderBottomColor: colors.border }]}>
+      <View style={styles.headerContent}>
+        <TouchableOpacity 
+          style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}
+          onPress={() => router.back()}
+        >
+          <Icon name="arrow-left" size={20} color={colors.text} />
+        </TouchableOpacity>
+        <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
+          Create Invoice
+        </Text>
+        <View style={{ width: 36 }} />
+      </View>
+    </View>
+  );
+
+  const renderClientSection = () => (
+    <View style={[styles.section, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <View style={styles.sectionHeader}>
+        <Icon name="user" size={16} color={colors.textMuted} />
+        <Text style={[styles.sectionTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Client Information</Text>
+      </View>
+      
+      <TouchableOpacity 
+        style={[styles.searchButton, { backgroundColor: `${colors.text}10`, borderColor: colors.border }]}
+        onPress={() => setShowClientSearch(true)}
+      >
+        <Icon name="search" size={14} color={colors.textMuted} />
+        <Text style={[styles.searchButtonText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+          Search existing clients
+        </Text>
+      </TouchableOpacity>
+
+      <View style={styles.field}>
+        <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Client Name *</Text>
+        <TextInput
+          style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular' }]}
+          value={clientName}
+          onChangeText={setClientName}
+          placeholder="Enter client name"
+          placeholderTextColor={colors.textMuted}
+        />
+      </View>
+
+      <View style={styles.row}>
+        <View style={[styles.field, { flex: 1, marginRight: 8 }]}>
+          <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Email</Text>
+          <TextInput
+            style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular' }]}
+            value={clientEmail}
+            onChangeText={setClientEmail}
+            placeholder="client@example.com"
+            placeholderTextColor={colors.textMuted}
+            keyboardType="email-address"
+          />
+        </View>
+        
+        <View style={[styles.field, { flex: 1 }]}>
+          <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Phone</Text>
+          <TextInput
+            style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular' }]}
+            value={clientPhone}
+            onChangeText={setClientPhone}
+            placeholder="Enter phone number"
+            placeholderTextColor={colors.textMuted}
+            keyboardType="phone-pad"
+          />
+        </View>
+      </View>
+
+      <View style={styles.field}>
+        <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Address</Text>
+        <TextInput
+          style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular', minHeight: 60 }]}
+          value={clientAddress}
+          onChangeText={setClientAddress}
+          placeholder="Enter client address"
+          placeholderTextColor={colors.textMuted}
+          multiline
+          numberOfLines={2}
+          textAlignVertical="top"
+        />
+      </View>
+    </View>
+  );
+
+  const renderInvoiceDetails = () => (
+    <View style={[styles.section, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <View style={styles.sectionHeader}>
+        <Icon name="file-invoice" size={16} color={colors.textMuted} />
+        <Text style={[styles.sectionTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Invoice Details</Text>
+      </View>
+      
+      <View style={styles.field}>
+        <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Invoice Number</Text>
+        <View style={[styles.staticValueContainer, { backgroundColor: `${colors.primary}10`, borderColor: colors.border }]}>
+          <Text style={[styles.staticValue, { color: colors.primary, fontFamily: 'Orbitron-Bold' }]}>{invoiceNumber}</Text>
+        </View>
+      </View>
+
+      <View style={styles.row}>
+        <TouchableOpacity 
+          style={[styles.field, { flex: 1, marginRight: 8 }]}
+          onPress={() => openCalendar('issue')}
+        >
+          <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Issue Date</Text>
+          <View style={[styles.dateInput, { backgroundColor: colors.background, borderColor: colors.border }]}>
+            <Icon name="calendar" size={14} color={colors.textMuted} />
+            <Text style={[styles.dateText, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{formatDate(issueDate)}</Text>
+          </View>
+        </TouchableOpacity>
+        
+        <TouchableOpacity 
+          style={[styles.field, { flex: 1 }]}
+          onPress={() => openCalendar('due')}
+        >
+          <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Due Date</Text>
+          <View style={[styles.dateInput, { backgroundColor: colors.background, borderColor: colors.border }]}>
+            <Icon name="calendar-check" size={14} color={colors.textMuted} />
+            <Text style={[styles.dateText, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{formatDate(dueDate)}</Text>
+          </View>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
+  const renderItemsSection = () => (
+    <View style={[styles.section, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <View style={styles.sectionHeader}>
+        <Icon name="shopping-bag" size={16} color={colors.textMuted} />
+        <Text style={[styles.sectionTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Order Items</Text>
+        <TouchableOpacity onPress={addItem} style={[styles.addButton, { backgroundColor: `${colors.text}15` }]}>
+          <Icon name="plus" size={12} color={colors.text} />
+          <Text style={[styles.addButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Add</Text>
+        </TouchableOpacity>
+      </View>
+      
+      {items.map((item, index) => (
+        <View key={item.id} style={[styles.itemCard, { backgroundColor: colors.background, borderColor: colors.border }]}>
+          <View style={styles.itemHeader}>
+            {items.length > 1 && (
+              <TouchableOpacity onPress={() => removeItem(item.id)}>
+                <Icon name="trash-alt" size={14} color={colors.error} />
+              </TouchableOpacity>
+            )}
+          </View>
+          
+          <View style={styles.field}>
+            <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Item Name</Text>
+            <TouchableOpacity 
+              style={[styles.productSearchButton, { backgroundColor: colors.background, borderColor: colors.border }]}
+              onPress={() => {
+                setSelectedItemIndex(index);
+                setShowProductSearch(true);
+              }}
+            >
+              <TextInput
+                style={[styles.productSearchInput, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
+                value={item.name}
+                onChangeText={(text) => updateItem(item.id, 'name', text)}
+                placeholder="Enter item name or search"
+                placeholderTextColor={colors.textMuted}
+              />
+              <Icon name="search" size={14} color={colors.textMuted} />
+            </TouchableOpacity>
+          </View>
+          
+          <View style={styles.row}>
+            <View style={[styles.field, { flex: 1, marginRight: 8 }]}>
+              <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Quantity</Text>
+              <TextInput
+                style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular' }]}
+                value={item.quantity.toString()}
+                onChangeText={(text) => updateItem(item.id, 'quantity', Number(text) || 0)}
+                keyboardType="numeric"
+                placeholder="0"
+                placeholderTextColor={colors.textMuted}
+              />
+            </View>
+            
+            <View style={[styles.field, { flex: 1 }]}>
+              <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Unit Price (KES)</Text>
+              <TextInput
+                style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular' }]}
+                value={item.unit_price.toString()}
+                onChangeText={(text) => updateItem(item.id, 'unit_price', Number(text) || 0)}
+                keyboardType="numeric"
+                placeholder="0.00"
+                placeholderTextColor={colors.textMuted}
+              />
+            </View>
+          </View>
+          
+          <View style={styles.itemTotal}>
+            <Text style={[styles.itemTotalLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Total:</Text>
+            <Text style={[styles.itemTotalValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
+              {formatCurrency(item.quantity * item.unit_price)}
+            </Text>
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+
+  const renderTotalsSection = () => (
+    <View style={[styles.section, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <View style={styles.field}>
+        <Text style={[styles.fieldLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Discount (KES)</Text>
+        <TextInput
+          style={[styles.input, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular' }]}
+          value={discount.toString()}
+          onChangeText={(text) => setDiscount(Number(text) || 0)}
+          keyboardType="numeric"
+          placeholder="0.00"
+          placeholderTextColor={colors.textMuted}
+        />
+      </View>
+      
+      <View style={styles.summaryRow}>
+        <Text style={[styles.summaryLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Subtotal</Text>
+        <Text style={[styles.summaryValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
+          {formatCurrency(subtotal)}
+        </Text>
+      </View>
+      
+      {discount > 0 && (
+        <View style={styles.summaryRow}>
+          <Text style={[styles.summaryLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Discount</Text>
+          <Text style={[styles.summaryValue, { color: colors.error, fontFamily: 'Orbitron-Bold' }]}>
+            -{formatCurrency(discount)}
+          </Text>
+        </View>
+      )}
+      
+      <View style={[styles.summaryRow, styles.totalRow]}>
+        <Text style={[styles.totalLabel, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Total Amount</Text>
+        <Text style={[styles.totalValue, { color: colors.primary, fontFamily: 'Orbitron-Bold' }]}>
+          {formatCurrency(total)}
+        </Text>
+      </View>
+    </View>
+  );
+
+  const renderNotesSection = () => (
+    <View style={[styles.section, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <View style={styles.sectionHeader}>
+        <Icon name="note-sticky" size={16} color={colors.textMuted} />
+        <Text style={[styles.sectionTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Notes</Text>
+      </View>
+      
+      <TextInput
+        style={[styles.notesInput, { backgroundColor: colors.background, color: colors.text, borderColor: colors.border, fontFamily: 'Orbitron-Regular', minHeight: 80 }]}
+        value={notes}
+        onChangeText={setNotes}
+        placeholder="Additional notes..."
+        placeholderTextColor={colors.textMuted}
+        multiline
+        numberOfLines={4}
+        textAlignVertical="top"
+      />
+    </View>
+  );
+
+  const renderActions = () => (
+    <View style={[styles.actionsContainer, { paddingBottom: insets.bottom + 16, backgroundColor: colors.background, borderTopColor: colors.border }]}>
+      <TouchableOpacity 
+        style={[styles.actionButton, styles.cancelButton, { backgroundColor: colors.card, borderColor: colors.border }]}
+        onPress={() => router.back()}
+        disabled={loading}
+      >
+        <Icon name="times" size={16} color={colors.textMuted} />
+        <Text style={[styles.cancelButtonText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
+      </TouchableOpacity>
+      
+      <TouchableOpacity 
+        style={[
+          styles.actionButton, 
+          styles.createButton,
+          { backgroundColor: isDark ? '#FFFFFF' : '#1F2937' }
+        ]}
+        onPress={createInvoice}
+        disabled={loading || !isConnected}
+      >
+        {loading ? (
+          <ActivityIndicator size="small" color={isDark ? '#1F2937' : '#FFFFFF'} />
+        ) : (
+          <>
+            <Icon name="check" size={16} color={isDark ? '#1F2937' : '#FFFFFF'} />
+            <Text style={[styles.createButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Bold' }]}>
+              Create Invoice
+            </Text>
+          </>
+        )}
+      </TouchableOpacity>
+    </View>
+  );
+
+  const renderClientSearchModal = () => (
+    <Modal
+      visible={showClientSearch}
+      transparent
+      animationType="slide"
+      onRequestClose={() => setShowClientSearch(false)}
+    >
+      <SafeAreaView style={[styles.modalContainer, { backgroundColor: colors.background }]}>
+        <View style={[styles.modalHeader, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
+          <TouchableOpacity onPress={() => setShowClientSearch(false)} style={[styles.modalBackButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Select Client</Text>
+          <View style={{ width: 36 }} />
+        </View>
+        
+        <View style={[styles.modalSearchInput, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <Icon name="search" size={16} color={colors.textMuted} />
+          <TextInput
+            style={[styles.modalSearchField, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}
+            placeholder="Search clients..."
+            placeholderTextColor={colors.textMuted}
+            value={clientSearchQuery}
+            onChangeText={setClientSearchQuery}
+            autoFocus
+          />
+        </View>
+        
+        <FlatList
+          data={filteredClients}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={styles.modalList}
+          showsVerticalScrollIndicator={false}
+          renderItem={({ item }) => (
+            <TouchableOpacity
+              style={[styles.clientItem, { borderBottomColor: colors.border }]}
+              onPress={() => selectClient(item)}
+            >
+              <View style={[styles.clientAvatar, { backgroundColor: `${colors.text}15` }]}>
+                <Text style={[styles.clientAvatarText, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
+                  {item.name.charAt(0).toUpperCase()}
+                </Text>
+              </View>
+              <View style={styles.clientInfo}>
+                <Text style={[styles.clientName, { color: colors.text, fontFamily: 'Orbitron-SemiBold' }]}>{item.name}</Text>
+                {item.email && (
+                  <Text style={[styles.clientEmail, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{item.email}</Text>
+                )}
+              </View>
+              <Icon name="chevron-right" size={14} color={colors.textMuted} />
+            </TouchableOpacity>
+          )}
+        />
+      </SafeAreaView>
+    </Modal>
+  );
+
+  const renderProductSearchModal = () => (
+    <Modal
+      visible={showProductSearch}
+      transparent
+      animationType="slide"
+      onRequestClose={() => {
+        setShowProductSearch(false);
+        setSelectedItemIndex(null);
+      }}
+    >
+      <SafeAreaView style={[styles.modalContainer, { backgroundColor: colors.background }]}>
+        <View style={[styles.modalHeader, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
+          <TouchableOpacity onPress={() => {
+            setShowProductSearch(false);
+            setSelectedItemIndex(null);
+          }} style={[styles.modalBackButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Select Product</Text>
+          <View style={{ width: 36 }} />
+        </View>
+        
+        <FlatList
+          data={products}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={styles.modalList}
+          showsVerticalScrollIndicator={false}
+          renderItem={({ item }) => (
+            <TouchableOpacity
+              style={[styles.productItem, { borderBottomColor: colors.border }]}
+              onPress={() => selectProduct(item)}
+            >
+              <View style={[styles.productIcon, { backgroundColor: `${colors.text}15` }]}>
+                <Icon name="box" size={18} color={colors.textMuted} />
+              </View>
+              <View style={styles.productInfo}>
+                <Text style={[styles.productName, { color: colors.text, fontFamily: 'Orbitron-SemiBold' }]}>{item.name}</Text>
+                <Text style={[styles.productPrice, { color: colors.primary, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(item.price)}</Text>
+              </View>
+              <Icon name="chevron-right" size={14} color={colors.textMuted} />
+            </TouchableOpacity>
+          )}
+        />
+      </SafeAreaView>
+    </Modal>
+  );
+
   const renderCalendarModal = () => {
     const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const dayNames = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
     
     const currentDate = selectedDate;
     const currentMonth = currentDate.getMonth();
@@ -602,48 +991,48 @@ export default function CreateInvoiceScreen() {
           activeOpacity={1}
           onPress={() => setShowCalendarModal(false)}
         >
-          <View style={styles.calendarModalContent}>
-            <View style={styles.calendarHeader}>
-              <Text style={styles.calendarTitle}>
+          <View style={[styles.calendarModalContent, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <View style={[styles.calendarHeader, { borderBottomColor: colors.border }]}>
+              <Text style={[styles.calendarTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
                 Select {calendarMode === 'issue' ? 'Issue Date' : 'Due Date'}
               </Text>
               <TouchableOpacity onPress={() => setShowCalendarModal(false)}>
-                <Icon name="times" size={20} color="#8E8E93" />
+                <Icon name="times" size={18} color={colors.textMuted} />
               </TouchableOpacity>
             </View>
 
-            <View style={styles.calendarNavigation}>
+            <View style={[styles.calendarNavigation, { borderBottomColor: colors.border }]}>
               <TouchableOpacity 
-                style={styles.calendarNavButton}
+                style={[styles.calendarNavButton, { backgroundColor: `${colors.text}10` }]}
                 onPress={() => {
                   const newDate = new Date(currentDate);
                   newDate.setMonth(newDate.getMonth() - 1);
                   setSelectedDate(newDate);
                 }}
               >
-                <Icon name="chevron-left" size={16} color="#C3B1E1" />
+                <Icon name="chevron-left" size={16} color={colors.text} />
               </TouchableOpacity>
               
-              <Text style={styles.calendarMonthYear}>
+              <Text style={[styles.calendarMonthYear, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>
                 {monthNames[currentMonth]} {currentYear}
               </Text>
               
               <TouchableOpacity 
-                style={styles.calendarNavButton}
+                style={[styles.calendarNavButton, { backgroundColor: `${colors.text}10` }]}
                 onPress={() => {
                   const newDate = new Date(currentDate);
                   newDate.setMonth(newDate.getMonth() + 1);
                   setSelectedDate(newDate);
                 }}
               >
-                <Icon name="chevron-right" size={16} color="#C3B1E1" />
+                <Icon name="chevron-right" size={16} color={colors.text} />
               </TouchableOpacity>
             </View>
 
             <View style={styles.calendarDaysHeader}>
               {dayNames.map(day => (
                 <View key={day} style={styles.calendarDayHeader}>
-                  <Text style={styles.calendarDayHeaderText}>{day}</Text>
+                  <Text style={[styles.calendarDayHeaderText, { color: colors.primary, fontFamily: 'Orbitron-Medium' }]}>{day}</Text>
                 </View>
               ))}
             </View>
@@ -656,18 +1045,16 @@ export default function CreateInvoiceScreen() {
                       key={dayIndex}
                       style={[
                         styles.calendarDay,
-                        date && styles.calendarDayItem,
-                        date && isSelectedDate(date) && styles.calendarDaySelected,
-                        date && isToday(date) && styles.calendarDayToday,
+                        date && isSelectedDate(date) && [styles.calendarDaySelected, { backgroundColor: colors.primary }],
+                        date && isToday(date) && [styles.calendarDayToday, { borderColor: colors.primary }],
                       ]}
                       onPress={() => date && handleDateSelect(date)}
                       disabled={!date}
                     >
                       <Text style={[
                         styles.calendarDayText,
-                        date && isSelectedDate(date) && styles.calendarDayTextSelected,
-                        date && isToday(date) && styles.calendarDayTextToday,
-                        !date && styles.calendarDayTextEmpty,
+                        { color: colors.text, fontFamily: 'Orbitron-Regular' },
+                        date && isSelectedDate(date) && [styles.calendarDayTextSelected, { color: isDark ? '#000000' : '#FFFFFF' }],
                       ]}>
                         {date ? date.getDate() : ''}
                       </Text>
@@ -690,554 +1077,49 @@ export default function CreateInvoiceScreen() {
       onRequestClose={() => setShowSuccessModal(false)}
     >
       <View style={styles.successModalOverlay}>
-        <View style={styles.successModalContent}>
-          <View style={styles.successIconContainer}>
-            <Icon name="check-circle" size={60} color="#10b981" />
+        <View style={[styles.successModalContent, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <View style={[styles.successIconContainer, { backgroundColor: `${colors.success}15` }]}>
+            <Icon name="check-circle" size={50} color={colors.success} />
           </View>
-          
-          <Text style={styles.successTitle}>Invoice Created!</Text>
-          <Text style={styles.successMessage}>
+          <Text style={[styles.successTitle, { color: colors.success, fontFamily: 'Orbitron-Bold' }]}>Invoice Created!</Text>
+          <Text style={[styles.successMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
             Your invoice has been created successfully.
           </Text>
-          
           <TouchableOpacity 
-            style={styles.successButton}
+            style={[styles.successButton, { backgroundColor: isDark ? '#FFFFFF' : '#1F2937' }]}
             onPress={goToInvoiceDetail}
           >
-            <Text style={styles.successButtonText}>View Invoice</Text>
-          </TouchableOpacity>
-          
-          <TouchableOpacity 
-            style={styles.successSecondaryButton}
-            onPress={() => {
-              setShowSuccessModal(false);
-              router.push('/invoices');
-            }}
-          >
-            <Text style={styles.successSecondaryText}>Go to Invoices</Text>
+            <Text style={[styles.successButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Bold' }]}>View Invoice</Text>
           </TouchableOpacity>
         </View>
       </View>
     </Modal>
-  );
-
-  const renderHeader = () => (
-    <View style={[styles.header, isSmallScreen && styles.headerSmall]}>
-      <View style={[styles.headerContent, isSmallScreen && styles.headerContentSmall]}>
-        <View style={styles.headerTitleContainer}>
-          <TouchableOpacity 
-            style={styles.backButton}
-            onPress={() => router.back()}
-          >
-            <Icon name="chevron-left" size={20} color="#C3B1E1" />
-          </TouchableOpacity>
-          <Text style={[styles.headerTitle, isSmallScreen && styles.headerTitleSmall]}>Create Invoice</Text>
-          {!isConnected && (
-            <View style={styles.offlineBadge}>
-              <Icon name="wifi-slash" size={10} color="#ef4444" />
-              <Text style={styles.offlineBadgeText}>Offline</Text>
-            </View>
-          )}
-        </View>
-      </View>
-    </View>
-  );
-
-  const renderClientSection = () => (
-    <View style={styles.section}>
-      <View style={styles.sectionHeader}>
-        <Icon name="user" size={20} color="#C3B1E1" />
-        <Text style={styles.sectionTitle}>Client Information</Text>
-      </View>
-      
-      <View style={styles.clientSearchContainer}>
-        <TouchableOpacity 
-          style={[
-            styles.clientSearchButton,
-            !isConnected && styles.clientSearchButtonDisabled
-          ]}
-          onPress={() => {
-            if (!isConnected) {
-              showNetworkMessage('error');
-              return;
-            }
-            setShowClientSearch(true);
-          }}
-          disabled={!isConnected}
-        >
-          <Icon 
-            name="search" 
-            size={16} 
-            color={isConnected ? "#C3B1E1" : "#666666"} 
-          />
-          <Text style={[
-            styles.clientSearchText,
-            !isConnected && styles.clientSearchTextDisabled
-          ]}>
-            {isConnected ? 'Search existing clients' : 'Offline - enter manually'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      <View style={styles.formGroup}>
-        <Text style={styles.label}>Full Name *</Text>
-        <View style={styles.inputContainer}>
-          <Icon name="user" size={16} color="#C3B1E1" style={styles.inputIcon} />
-          <TextInput
-            style={styles.input}
-            placeholder="John Doe"
-            placeholderTextColor="#8E8E93"
-            value={clientName}
-            onChangeText={setClientName}
-          />
-        </View>
-      </View>
-
-      <View style={styles.formRow}>
-        <View style={[styles.formGroup, { flex: 1, marginRight: 8 }]}>
-          <Text style={styles.label}>Email</Text>
-          <View style={styles.inputContainer}>
-            <Icon name="envelope" size={16} color="#C3B1E1" style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              placeholder="john@company.com"
-              placeholderTextColor="#8E8E93"
-              value={clientEmail}
-              onChangeText={setClientEmail}
-              keyboardType="email-address"
-            />
-          </View>
-        </View>
-        
-        <View style={[styles.formGroup, { flex: 1, marginLeft: 8 }]}>
-          <Text style={styles.label}>Phone</Text>
-          <View style={styles.inputContainer}>
-            <Icon name="phone" size={16} color="#C3B1E1" style={styles.inputIcon} />
-            <TextInput
-              style={styles.input}
-              placeholder="0712345678"
-              placeholderTextColor="#8E8E93"
-              value={clientPhone}
-              onChangeText={setClientPhone}
-              keyboardType="phone-pad"
-            />
-          </View>
-        </View>
-      </View>
-
-      <View style={styles.formGroup}>
-        <Text style={styles.label}>Company</Text>
-        <View style={styles.inputContainer}>
-          <Icon name="building" size={16} color="#C3B1E1" style={styles.inputIcon} />
-          <TextInput
-            style={styles.input}
-            placeholder="Company Ltd"
-            placeholderTextColor="#8E8E93"
-            value={clientCompany}
-            onChangeText={setClientCompany}
-          />
-        </View>
-      </View>
-
-      <View style={styles.formGroup}>
-        <Text style={styles.label}>Address</Text>
-        <View style={styles.inputContainer}>
-          <Icon name="location-dot" size={16} color="#C3B1E1" style={styles.inputIcon} />
-          <TextInput
-            style={[styles.input, { height: 80, textAlignVertical: 'top' }]}
-            placeholder="123 Street, City, Country"
-            placeholderTextColor="#8E8E93"
-            value={clientAddress}
-            onChangeText={setClientAddress}
-            multiline
-          />
-        </View>
-      </View>
-    </View>
-  );
-
-  const renderInvoiceDetails = () => (
-    <View style={styles.section}>
-      <View style={styles.sectionHeader}>
-        <Icon name="file-invoice" size={20} color="#C3B1E1" />
-        <Text style={styles.sectionTitle}>Invoice Details</Text>
-      </View>
-      
-      <View style={styles.formGroup}>
-        <Text style={styles.label}>Invoice Number</Text>
-        <View style={[styles.inputContainer, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]}>
-          <Icon name="hashtag" size={16} color="#C3B1E1" style={styles.inputIcon} />
-          <Text style={styles.invoiceNumberText}>{invoiceNumber}</Text>
-        </View>
-      </View>
-
-      <View style={styles.formRow}>
-        <TouchableOpacity 
-          style={[styles.formGroup, { flex: 1, marginRight: 8 }]}
-          onPress={() => openCalendar('issue')}
-        >
-          <Text style={styles.label}>Issue Date</Text>
-          <View style={[styles.inputContainer, styles.dateInput]}>
-            <Icon name="calendar" size={16} color="#C3B1E1" style={styles.inputIcon} />
-            <Text style={styles.dateText}>{formatDate(issueDate)}</Text>
-            <Icon name="chevron-down" size={14} color="#8E8E93" style={{ marginLeft: 8 }} />
-          </View>
-        </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={[styles.formGroup, { flex: 1, marginLeft: 8 }]}
-          onPress={() => openCalendar('due')}
-        >
-          <Text style={styles.label}>Due Date</Text>
-          <View style={[styles.inputContainer, styles.dateInput]}>
-            <Icon name="calendar-check" size={16} color="#C3B1E1" style={styles.inputIcon} />
-            <Text style={styles.dateText}>{formatDate(dueDate)}</Text>
-            <Icon name="chevron-down" size={14} color="#8E8E93" style={{ marginLeft: 8 }} />
-          </View>
-        </TouchableOpacity>
-      </View>
-    </View>
-  );
-
-  const renderItemsSection = () => (
-    <View style={styles.section}>
-      <View style={[styles.sectionHeader, { marginBottom: 16 }]}>
-        <Icon name="list-check" size={20} color="#C3B1E1" />
-        <Text style={styles.sectionTitle}>Invoice Items</Text>
-        <TouchableOpacity 
-          style={styles.addItemButton}
-          onPress={addItem}
-        >
-          <Icon name="plus" size={16} color="#C3B1E1" />
-          <Text style={styles.addItemText}>Add Item</Text>
-        </TouchableOpacity>
-      </View>
-      
-      <View style={styles.itemsHeader}>
-        <Text style={[styles.itemHeaderText, { flex: 3 }]}>Description</Text>
-        <Text style={[styles.itemHeaderText, { flex: 1 }]}>Qty</Text>
-        <Text style={[styles.itemHeaderText, { flex: 2 }]}>Price</Text>
-        <Text style={[styles.itemHeaderText, { flex: 2 }]}>Total</Text>
-        <View style={{ width: 40 }} />
-      </View>
-      
-      {items.map((item, index) => (
-        <View key={item.id} style={styles.itemRow}>
-          <TouchableOpacity 
-            style={[
-              styles.itemInputContainer, 
-              { flex: 3, marginRight: 8 },
-              !isConnected && styles.itemInputContainerDisabled
-            ]}
-            onPress={() => {
-              if (!isConnected) {
-                showNetworkMessage('error');
-                return;
-              }
-              setSelectedItemIndex(index);
-              setShowProductSearch(true);
-            }}
-            disabled={!isConnected}
-          >
-            <TextInput
-              style={styles.itemInput}
-              placeholder="Item description"
-              placeholderTextColor="#8E8E93"
-              value={item.description}
-              onChangeText={(text) => updateItem(item.id, 'description', text)}
-            />
-            <Icon 
-              name="search" 
-              size={14} 
-              color={isConnected ? "#C3B1E1" : "#666666"} 
-            />
-          </TouchableOpacity>
-          
-          <TextInput
-            style={[styles.itemInput, { flex: 1, marginRight: 8, textAlign: 'center' }]}
-            placeholder="1"
-            placeholderTextColor="#8E8E93"
-            value={item.quantity.toString()}
-            onChangeText={(text) => updateItem(item.id, 'quantity', parseInt(text) || 0)}
-            keyboardType="numeric"
-          />
-          
-          <TextInput
-            style={[styles.itemInput, { flex: 2, marginRight: 8, textAlign: 'right' }]}
-            placeholder="0.00"
-            placeholderTextColor="#8E8E93"
-            value={item.price.toString()}
-            onChangeText={(text) => updateItem(item.id, 'price', parseFloat(text) || 0)}
-            keyboardType="numeric"
-          />
-          
-          <View style={[styles.totalContainer, { flex: 2, marginRight: 8 }]}>
-            <Text style={styles.totalText}>{formatCurrency(item.total)}</Text>
-          </View>
-          
-          {items.length > 1 && (
-            <TouchableOpacity 
-              style={styles.removeItemButton}
-              onPress={() => removeItem(item.id)}
-            >
-              <Icon name="trash" size={16} color="#ef4444" />
-            </TouchableOpacity>
-          )}
-        </View>
-      ))}
-    </View>
-  );
-
-  const renderTotalsSection = () => (
-    <View style={styles.section}>
-      <View style={styles.sectionHeader}>
-        <Icon name="calculator" size={20} color="#C3B1E1" />
-        <Text style={styles.sectionTitle}>Totals</Text>
-      </View>
-      
-      <View style={styles.totalsRow}>
-        <Text style={styles.totalLabel}>Subtotal</Text>
-        <Text style={styles.totalValue}>{formatCurrency(subtotal)}</Text>
-      </View>
-      
-      <View style={styles.totalsRow}>
-        <View style={styles.discountContainer}>
-          <Icon name="tag" size={16} color="#f59e0b" style={{ marginRight: 8 }} />
-          <Text style={styles.totalLabel}>Discount</Text>
-        </View>
-        <View style={styles.discountInputContainer}>
-          <Text style={styles.currencySymbol}>KES</Text>
-          <TextInput
-            style={styles.discountInput}
-            placeholder="0.00"
-            placeholderTextColor="#8E8E93"
-            value={discount.toString()}
-            onChangeText={(text) => setDiscount(parseFloat(text) || 0)}
-            keyboardType="numeric"
-          />
-        </View>
-      </View>
-      
-      <View style={[styles.totalsRow, styles.grandTotalRow]}>
-        <Text style={styles.grandTotalLabel}>Grand Total</Text>
-        <Text style={styles.grandTotalValue}>{formatCurrency(total)}</Text>
-      </View>
-    </View>
-  );
-
-  const renderNotesSection = () => (
-    <View style={styles.section}>
-      <View style={styles.sectionHeader}>
-        <Icon name="note-sticky" size={20} color="#C3B1E1" />
-        <Text style={styles.sectionTitle}>Notes</Text>
-      </View>
-      
-      <View style={styles.inputContainer}>
-        <Icon name="pen-to-square" size={16} color="#C3B1E1" style={styles.inputIcon} />
-        <TextInput
-          style={[styles.input, { height: 100, textAlignVertical: 'top' }]}
-          placeholder="Add any additional notes or terms..."
-          placeholderTextColor="#8E8E93"
-          value={notes}
-          onChangeText={setNotes}
-          multiline
-        />
-      </View>
-    </View>
-  );
-
-  const renderClientSearchModal = () => (
-    <Modal
-      visible={showClientSearch}
-      transparent
-      animationType="slide"
-      onRequestClose={() => setShowClientSearch(false)}
-    >
-      <SafeAreaView style={styles.modalContainer}>
-        <View style={styles.modalHeader}>
-          <TouchableOpacity onPress={() => setShowClientSearch(false)} style={styles.modalBackButton}>
-            <Icon name="arrow-left" size={20} color="#C3B1E1" />
-          </TouchableOpacity>
-          <Text style={styles.modalTitle}>Select Client</Text>
-          <View style={{ width: 40 }} />
-        </View>
-        
-        <View style={styles.searchInputContainer}>
-          <Icon name="search" size={16} color="#8E8E93" style={styles.searchIcon} />
-          <TextInput
-            style={styles.searchInput}
-            placeholder="Search clients..."
-            placeholderTextColor="#8E8E93"
-            value={clientSearchQuery}
-            onChangeText={setClientSearchQuery}
-            autoFocus
-          />
-        </View>
-        
-        {filteredClients.length > 0 ? (
-          <FlatList
-            data={filteredClients}
-            renderItem={({ item }) => (
-              <TouchableOpacity
-                style={styles.clientItem}
-                onPress={() => selectClient(item)}
-              >
-                <View style={styles.clientAvatar}>
-                  <Text style={styles.clientAvatarText}>
-                    {item.name.charAt(0).toUpperCase()}
-                  </Text>
-                </View>
-                <View style={styles.clientInfo}>
-                  <Text style={styles.clientItemName}>{item.name}</Text>
-                  {item.company && (
-                    <Text style={styles.clientItemCompany}>{item.company}</Text>
-                  )}
-                  {item.email && (
-                    <Text style={styles.clientItemEmail}>{item.email}</Text>
-                  )}
-                </View>
-                <Icon name="chevron-right" size={16} color="#8E8E93" />
-              </TouchableOpacity>
-            )}
-            keyExtractor={(item) => item.id}
-            contentContainerStyle={styles.clientsList}
-            showsVerticalScrollIndicator={false}
-          />
-        ) : (
-          <View style={styles.noResults}>
-            <Icon name="users" size={50} color="#8E8E93" />
-            <Text style={styles.noResultsText}>No clients found</Text>
-            <Text style={styles.noResultsSubtext}>
-              {clientSearchQuery ? 'Try a different search' : 'Create an invoice to add clients'}
-            </Text>
-          </View>
-        )}
-      </SafeAreaView>
-    </Modal>
-  );
-
-  const renderProductSearchModal = () => (
-    <Modal
-      visible={showProductSearch}
-      transparent
-      animationType="slide"
-      onRequestClose={() => {
-        setShowProductSearch(false);
-        setSelectedItemIndex(null);
-      }}
-    >
-      <SafeAreaView style={styles.modalContainer}>
-        <View style={styles.modalHeader}>
-          <TouchableOpacity onPress={() => {
-            setShowProductSearch(false);
-            setSelectedItemIndex(null);
-          }} style={styles.modalBackButton}>
-            <Icon name="arrow-left" size={20} color="#C3B1E1" />
-          </TouchableOpacity>
-          <Text style={styles.modalTitle}>Select Product</Text>
-          <View style={{ width: 40 }} />
-        </View>
-        
-        {products.length > 0 ? (
-          <FlatList
-            data={products}
-            renderItem={({ item }) => (
-              <TouchableOpacity
-                style={styles.productItem}
-                onPress={() => selectProduct(item)}
-              >
-                <View style={styles.productIcon}>
-                  <Icon name="box" size={20} color="#C3B1E1" />
-                </View>
-                <View style={styles.productInfo}>
-                  <Text style={styles.productName}>{item.name}</Text>
-                  {item.description && (
-                    <Text style={styles.productDescription}>{item.description}</Text>
-                  )}
-                </View>
-                <View style={styles.productPriceContainer}>
-                  <Text style={styles.productPrice}>{formatCurrency(item.price)}</Text>
-                </View>
-              </TouchableOpacity>
-            )}
-            keyExtractor={(item) => item.id}
-            contentContainerStyle={styles.productsList}
-            showsVerticalScrollIndicator={false}
-          />
-        ) : (
-          <View style={styles.noResults}>
-            <Icon name="box" size={50} color="#8E8E93" />
-            <Text style={styles.noResultsText}>No products found</Text>
-            <Text style={styles.noResultsSubtext}>
-              {isConnected ? 'Add products in the products section' : 'Offline - no products available'}
-            </Text>
-          </View>
-        )}
-      </SafeAreaView>
-    </Modal>
-  );
-
-  const renderActions = () => (
-    <View style={[styles.actionsContainer, { paddingBottom: insets.bottom + 16 }]}>
-      <TouchableOpacity 
-        style={[styles.actionButton, styles.cancelButton]}
-        onPress={() => router.back()}
-        disabled={loading}
-      >
-        <Icon name="times" size={18} color="#FFFFFF" />
-        <Text style={styles.cancelButtonText}>Cancel</Text>
-      </TouchableOpacity>
-      
-      <TouchableOpacity 
-        style={[
-          styles.actionButton, 
-          styles.sendButton,
-          !isConnected && styles.sendButtonDisabled
-        ]}
-        onPress={createInvoice}
-        disabled={loading || !isConnected}
-      >
-        {loading ? (
-          <ActivityIndicator size="small" color="#000000" />
-        ) : (
-          <>
-            <Icon 
-              name="check" 
-              size={18} 
-              color={isConnected ? "#000000" : "#666666"} 
-            />
-            <Text style={[
-              styles.sendButtonText,
-              !isConnected && styles.sendButtonTextDisabled
-            ]}>
-              {isConnected ? 'Create Invoice' : 'Offline'}
-            </Text>
-          </>
-        )}
-      </TouchableOpacity>
-    </View>
   );
 
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       
       {renderNetworkAlert()}
       {renderHeader()}
       
-      <ScrollView 
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: 80 + insets.bottom }]}
-        automaticallyAdjustKeyboardInsets={true}
+      <KeyboardAvoidingView 
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={styles.keyboardAvoidingView}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 0}
       >
-        {renderClientSection()}
-        {renderInvoiceDetails()}
-        {renderItemsSection()}
-        {renderTotalsSection()}
-        {renderNotesSection()}
-        
-        <View style={styles.spacer} />
-      </ScrollView>
+        <ScrollView 
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: 80 + insets.bottom }]}
+          keyboardShouldPersistTaps="handled"
+        >
+          {renderClientSection()}
+          {renderInvoiceDetails()}
+          {renderItemsSection()}
+          {renderTotalsSection()}
+          {renderNotesSection()}
+        </ScrollView>
+      </KeyboardAvoidingView>
       
       {renderActions()}
       {renderCalendarModal()}
@@ -1251,27 +1133,27 @@ export default function CreateInvoiceScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
   },
-  // Network Alert Styles
+  keyboardAvoidingView: {
+    flex: 1,
+  },
+  // Network Alert
   networkAlert: {
-    marginHorizontal: 20,
+    marginHorizontal: 16,
     marginTop: 12,
-    marginBottom: 8,
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
     overflow: 'hidden',
   },
   networkAlertContent: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    padding: 12,
   },
   networkAlertIcon: {
     width: 32,
     height: 32,
-    borderRadius: 8,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
@@ -1285,311 +1167,207 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   networkAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
     fontSize: 12,
-    lineHeight: 16,
   },
   networkAlertClose: {
     width: 28,
     height: 28,
-    borderRadius: 14,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginLeft: 8,
   },
-  offlineBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginLeft: 8,
-    gap: 4,
-  },
-  offlineBadgeText: {
-    color: '#ef4444',
-    fontSize: 10,
-    fontWeight: '600',
-  },
   // Header
   header: {
-    backgroundColor: '#000000',
     paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  headerSmall: {
-    paddingVertical: 10,
   },
   headerContent: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
-  },
-  headerContentSmall: {
-    paddingHorizontal: 15,
-  },
-  headerTitleContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
+    paddingHorizontal: 16,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   headerTitle: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 18,
     fontWeight: '700',
   },
-  headerTitleSmall: {
-    fontSize: 20,
-  },
   scrollContent: {
-    paddingBottom: 100,
-  },
-  spacer: {
-    height: 100,
+    paddingHorizontal: 16,
+    paddingTop: 20,
   },
   // Sections
   section: {
-    backgroundColor: '#000000',
-    marginHorizontal: 20,
-    marginTop: 20,
-    borderRadius: 12,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
-    padding: 20,
+    padding: 14,
+    marginBottom: 14,
   },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    marginBottom: 20,
+    gap: 8,
+    marginBottom: 14,
   },
   sectionTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  // Form
-  formGroup: {
-    marginBottom: 16,
-  },
-  formRow: {
-    flexDirection: 'row',
-    marginBottom: 16,
-  },
-  label: {
-    color: '#8E8E93',
     fontSize: 14,
-    fontWeight: '500',
-    marginBottom: 8,
+    fontWeight: '700',
+    flex: 1,
   },
-  inputContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#000000',
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#24262B',
-    paddingHorizontal: 12,
+  // Form Elements
+  field: {
+    marginBottom: 12,
   },
-  inputIcon: {
-    marginRight: 8,
+  fieldLabel: {
+    fontSize: 12,
+    marginBottom: 4,
   },
   input: {
-    flex: 1,
-    color: '#FFFFFF',
-    fontSize: 14,
-    paddingVertical: 12,
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 10,
+    fontSize: 13,
   },
-  invoiceNumberText: {
-    color: '#C3B1E1',
+  row: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  staticValueContainer: {
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 10,
+  },
+  staticValue: {
     fontSize: 14,
     fontWeight: '600',
-    paddingVertical: 12,
   },
   dateInput: {
-    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 10,
   },
   dateText: {
-    color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 13,
     flex: 1,
   },
-  // Client Search
-  clientSearchContainer: {
-    marginBottom: 20,
-  },
-  clientSearchButton: {
+  // Search Buttons
+  searchButton: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderRadius: 8,
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 12,
+    marginBottom: 14,
   },
-  clientSearchButtonDisabled: {
-    backgroundColor: 'rgba(102, 102, 102, 0.1)',
-  },
-  clientSearchText: {
-    color: '#C3B1E1',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  clientSearchTextDisabled: {
-    color: '#666666',
+  searchButtonText: {
+    fontSize: 13,
   },
   // Items
-  addItemButton: {
+  addButton: {
     flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  addButtonText: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  itemCard: {
+    borderRadius: 7,
+    borderWidth: 1,
+    padding: 12,
+    marginBottom: 12,
+  },
+  itemHeader: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  productSearchButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+  },
+  productSearchInput: {
+    flex: 1,
+    fontSize: 13,
+    padding: 0,
+  },
+  itemTotal: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 8,
-    marginLeft: 'auto',
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 0.5,
   },
-  addItemText: {
-    color: '#C3B1E1',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  itemsHeader: {
-    flexDirection: 'row',
-    paddingBottom: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-    marginBottom: 12,
-  },
-  itemHeaderText: {
-    color: '#8E8E93',
+  itemTotalLabel: {
     fontSize: 12,
     fontWeight: '600',
-    textAlign: 'center',
   },
-  itemRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  itemInputContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#000000',
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#24262B',
-    paddingHorizontal: 8,
-  },
-  itemInputContainerDisabled: {
-    backgroundColor: 'rgba(102, 102, 102, 0.1)',
-    borderColor: '#333333',
-  },
-  itemInput: {
-    color: '#FFFFFF',
+  itemTotalValue: {
     fontSize: 14,
-    paddingVertical: 8,
+    fontWeight: '700',
   },
-  totalContainer: {
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  totalText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  removeItemButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  // Totals
-  totalsRow: {
+  // Summary
+  summaryRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(36, 38, 43, 0.5)',
+    marginBottom: 8,
   },
-  grandTotalRow: {
-    borderBottomWidth: 0,
-    marginTop: 8,
-    paddingVertical: 16,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
-    borderRadius: 8,
-    paddingHorizontal: 12,
+  summaryLabel: {
+    fontSize: 12,
+  },
+  summaryValue: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  totalRow: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 0.5,
   },
   totalLabel: {
-    color: '#8E8E93',
-    fontSize: 16,
+    fontSize: 14,
+    fontWeight: '700',
   },
   totalValue: {
-    color: '#FFFFFF',
     fontSize: 16,
-    fontWeight: '600',
+    fontWeight: '700',
   },
-  discountContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  discountInputContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#000000',
-    borderRadius: 6,
+  notesInput: {
     borderWidth: 1,
-    borderColor: '#24262B',
-    paddingHorizontal: 8,
-  },
-  currencySymbol: {
-    color: '#f59e0b',
-    fontSize: 14,
-    fontWeight: '600',
-    marginRight: 4,
-  },
-  discountInput: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-    paddingVertical: 4,
-    minWidth: 60,
-    textAlign: 'right',
-  },
-  grandTotalLabel: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  grandTotalValue: {
-    color: '#C3B1E1',
-    fontSize: 20,
-    fontWeight: '700',
+    borderRadius: 7,
+    padding: 12,
+    fontSize: 13,
   },
   // Actions
   actionsContainer: {
     flexDirection: 'row',
     gap: 12,
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    backgroundColor: '#000000',
+    paddingHorizontal: 16,
+    paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: '#24262B',
     position: 'absolute',
     bottom: 0,
     left: 0,
@@ -1601,32 +1379,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    paddingVertical: 16,
-    borderRadius: 8,
+    paddingVertical: 12,
+    borderRadius: 7,
   },
   cancelButton: {
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
     borderWidth: 1,
-    borderColor: '#24262B',
   },
   cancelButtonText: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
+    fontSize: 14,
+    fontWeight: '500',
   },
-  sendButton: {
-    backgroundColor: '#C3B1E1',
+  createButton: {
+    borderWidth: 0,
   },
-  sendButtonDisabled: {
-    backgroundColor: '#333333',
-  },
-  sendButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  sendButtonTextDisabled: {
-    color: '#666666',
+  createButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
   },
   // Calendar Modal
   calendarModalOverlay: {
@@ -1637,105 +1405,79 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
   },
   calendarModalContent: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
+    borderRadius: 12,
     width: '100%',
-    maxWidth: 400,
+    maxWidth: 350,
     borderWidth: 1,
-    borderColor: '#24262B',
     overflow: 'hidden',
   },
   calendarHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: 20,
+    padding: 14,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   calendarTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: '600',
   },
   calendarNavigation: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   calendarNavButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   calendarMonthYear: {
-    color: '#FFFFFF',
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: '600',
   },
   calendarDaysHeader: {
     flexDirection: 'row',
-    paddingHorizontal: 20,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
+    paddingHorizontal: 10,
+    paddingVertical: 10,
   },
   calendarDayHeader: {
     flex: 1,
     alignItems: 'center',
   },
   calendarDayHeaderText: {
-    color: '#8E8E93',
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '600',
   },
   calendarGrid: {
-    padding: 20,
+    padding: 10,
   },
   calendarWeek: {
     flexDirection: 'row',
-    marginBottom: 8,
+    marginBottom: 4,
   },
   calendarDay: {
     flex: 1,
-    margin: 2,
-    borderRadius: 8,
-    justifyContent: 'center',
     alignItems: 'center',
-  },
-  calendarDayItem: {
-    aspectRatio: 1,
+    justifyContent: 'center',
   },
   calendarDaySelected: {
-    backgroundColor: '#C3B1E1',
+    borderRadius: 7,
   },
   calendarDayToday: {
     borderWidth: 1,
-    borderColor: '#C3B1E1',
-    borderRadius: 8,
+    borderRadius: 7,
   },
   calendarDayText: {
-    color: '#FFFFFF',
     fontSize: 14,
-    fontWeight: '500',
   },
   calendarDayTextSelected: {
-    color: '#000000',
     fontWeight: '700',
-  },
-  calendarDayTextToday: {
-    color: '#C3B1E1',
-    fontWeight: '700',
-  },
-  calendarDayTextEmpty: {
-    color: 'transparent',
   },
   // Success Modal
   successModalOverlay: {
@@ -1746,161 +1488,122 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
   },
   successModalContent: {
-    backgroundColor: '#000000',
-    borderRadius: 20,
-    padding: 30,
+    borderRadius: 16,
+    padding: 24,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#24262B',
     width: '100%',
-    maxWidth: 400,
+    maxWidth: 340,
   },
   successIconContainer: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
     marginBottom: 20,
   },
   successTitle: {
-    color: '#10b981',
-    fontSize: 24,
+    fontSize: 20,
     fontWeight: '700',
-    marginBottom: 16,
-  },
-  successMessage: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    textAlign: 'center',
-    marginBottom: 24,
-    lineHeight: 24,
-  },
-  successButton: {
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 32,
-    paddingVertical: 16,
-    borderRadius: 10,
-    width: '100%',
-    alignItems: 'center',
     marginBottom: 12,
   },
-  successButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
+  successMessage: {
+    fontSize: 14,
+    textAlign: 'center',
+    marginBottom: 24,
+    lineHeight: 20,
   },
-  successSecondaryButton: {
-    paddingHorizontal: 32,
+  successButton: {
+    paddingHorizontal: 24,
     paddingVertical: 12,
-    borderRadius: 10,
+    borderRadius: 7,
     width: '100%',
     alignItems: 'center',
   },
-  successSecondaryText: {
-    color: '#C3B1E1',
+  successButtonText: {
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   // Modals
   modalContainer: {
     flex: 1,
-    backgroundColor: '#000000',
   },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 20,
+    paddingHorizontal: 16,
     paddingVertical: 12,
-    backgroundColor: '#000000',
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
   modalBackButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    width: 36,
+    height: 36,
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
   modalTitle: {
-    color: '#FFFFFF',
     fontSize: 18,
     fontWeight: '600',
   },
-  searchInputContainer: {
+  modalSearchInput: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#000000',
-    margin: 20,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#24262B',
+    gap: 8,
+    margin: 16,
     paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  searchIcon: {
-    marginRight: 8,
-  },
-  searchInput: {
+  modalSearchField: {
     flex: 1,
-    color: '#FFFFFF',
-    fontSize: 16,
-    paddingVertical: 12,
+    fontSize: 14,
   },
-  clientsList: {
-    paddingHorizontal: 20,
+  modalList: {
+    paddingHorizontal: 16,
   },
   clientItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(36, 38, 43, 0.5)',
+    paddingVertical: 12,
+    borderBottomWidth: 0.5,
   },
   clientAvatar: {
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
   },
   clientAvatarText: {
-    color: '#C3B1E1',
     fontSize: 18,
     fontWeight: '700',
   },
   clientInfo: {
     flex: 1,
   },
-  clientItemName: {
-    color: '#FFFFFF',
+  clientName: {
     fontSize: 16,
     fontWeight: '600',
     marginBottom: 2,
   },
-  clientItemCompany: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 2,
-  },
-  clientItemEmail: {
-    color: '#8E8E93',
+  clientEmail: {
     fontSize: 12,
-  },
-  productsList: {
-    paddingHorizontal: 20,
   },
   productItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(36, 38, 43, 0.5)',
+    paddingVertical: 12,
+    borderBottomWidth: 0.5,
   },
   productIcon: {
     width: 44,
     height: 44,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
@@ -1909,42 +1612,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   productName: {
-    color: '#FFFFFF',
     fontSize: 16,
     fontWeight: '600',
     marginBottom: 2,
   },
-  productDescription: {
-    color: '#8E8E93',
-    fontSize: 12,
-  },
-  productPriceContainer: {
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
   productPrice: {
-    color: '#C3B1E1',
-    fontSize: 14,
+    fontSize: 12,
     fontWeight: '600',
-  },
-  noResults: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: 80,
-  },
-  noResultsText: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-    marginTop: 16,
-    marginBottom: 8,
-  },
-  noResultsSubtext: {
-    color: '#8E8E93',
-    fontSize: 14,
-    textAlign: 'center',
   },
 });

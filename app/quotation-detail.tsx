@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,82 +7,91 @@ import {
   TouchableOpacity,
   SafeAreaView,
   StatusBar,
-  useWindowDimensions,
-  Alert,
-  Modal,
   ActivityIndicator,
+  Alert,
   Share,
-  Platform,
-  Linking,
+  Modal,
   TextInput,
+  Linking,
   Animated,
+  RefreshControl,
+  Dimensions,
+  Platform,
 } from 'react-native';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/FontAwesome6';
 import * as Print from 'expo-print';
-import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
-import * as MediaLibrary from 'expo-media-library';
+import { useTheme } from './contexts/ThemeContext';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 
-// Supabase configuration
+const { width, height } = Dimensions.get('window');
 const SUPABASE_URL = 'https://balpwwwsmekiwtznuqnd.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_MXWTSjd8S8no2SgVip5RPw_DNhJsk6e';
 
-interface QuotationItem {
-  id: string;
-  description: string;
-  quantity: number;
-  price: number;
-  total: number;
-}
+// Light theme shadow
+const lightShadow = {
+  ...Platform.select({
+    ios: {
+      shadowColor: '#000000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.08,
+      shadowRadius: 4,
+    },
+    android: {
+      elevation: 2,
+    },
+  }),
+};
 
-interface Quotation {
+// Global cache references
+let cachedQuotation: Quotation | null = null;
+let cachedQuotationId: string | null = null;
+let globalQuotationsCache: Quotation[] = [];
+let isGlobalCacheLoaded = false;
+
+type QuotationItem = {
+  id?: string;
+  name: string;
+  description?: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+};
+
+type Quotation = {
   id: string;
   quotation_number: string;
   client_name: string;
-  client_email: string;
-  client_phone: string;
-  client_company: string;
-  client_address: string;
+  client_email?: string;
+  client_phone?: string;
+  client_address?: string;
   issue_date: string;
   valid_until: string;
   items: QuotationItem[];
   subtotal: number;
   discount: number;
   total: number;
-  notes: string;
-  terms: string[];
-  status: string;
+  notes?: string;
+  status: 'draft' | 'pending' | 'accepted' | 'rejected' | 'expired';
   created_at: string;
   updated_at: string;
-}
-
-type ActionItem = {
-  label: string;
-  icon: string;
-  color: string;
-  action: string;
 };
 
-// Shimmer Components
-const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number | string; height: number; style?: any; borderRadius?: number }) => {
+// Shimmer Components (keep as is from your original)
+const ShimmerBlock = ({ width, height, isDark, style, borderRadius = 4 }: { width: number | string; height: number; isDark: boolean; style?: any; borderRadius?: number }) => {
   const shimmerAnim = useRef(new Animated.Value(0)).current;
+  const baseColor = isDark ? '#1a1c21' : '#E5E5E5';
 
   useEffect(() => {
     Animated.loop(
-      Animated.sequence([
-        Animated.timing(shimmerAnim, {
-          toValue: 1,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-        Animated.timing(shimmerAnim, {
-          toValue: 0,
-          duration: 1200,
-          useNativeDriver: true,
-        }),
-      ])
+      Animated.timing(shimmerAnim, {
+        toValue: 1,
+        duration: 1200,
+        useNativeDriver: true,
+      })
     ).start();
   }, []);
 
@@ -91,13 +100,15 @@ const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number
     outputRange: [-200, 200],
   });
 
+  const shimmerColor = isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.08)';
+
   return (
-    <View style={[{ width, height, backgroundColor: '#1a1c21', borderRadius, overflow: 'hidden' }, style]}>
+    <View style={[{ width, height, backgroundColor: baseColor, borderRadius, overflow: 'hidden' }, style]}>
       <Animated.View
         style={{
           width: '100%',
           height: '100%',
-          backgroundColor: 'rgba(255, 255, 255, 0.08)',
+          backgroundColor: shimmerColor,
           transform: [{ translateX }],
         }}
       />
@@ -105,201 +116,487 @@ const ShimmerLine = ({ width, height, style, borderRadius = 8 }: { width: number
   );
 };
 
-const ShimmerInfoCard = () => (
-  <View style={[styles.infoCard, { backgroundColor: '#000000', borderColor: '#24262B' }]}>
-    <View style={{ flexDirection: 'row', gap: 20, marginBottom: 20 }}>
-      <View style={{ flex: 1 }}>
-        <ShimmerLine width={40} height={12} borderRadius={4} style={{ marginBottom: 6 }} />
-        <ShimmerLine width={100} height={16} borderRadius={6} />
+const ShimmerStatusBadge = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.statusBadge, { backgroundColor: isDark ? '#1a1c21' : '#E5E5E5', borderColor: 'transparent', marginHorizontal: 16, marginTop: 16, marginBottom: 12, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, alignSelf: 'flex-start' }]}>
+    <ShimmerBlock width={12} height={12} isDark={isDark} borderRadius={6} />
+    <ShimmerBlock width={60} height={10} isDark={isDark} />
+  </View>
+);
+
+const ShimmerInfoCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 14, borderRadius: 7, borderWidth: 1 }]}>
+    <View style={styles.cardRow}>
+      <View style={styles.cardColumn}>
+        <ShimmerBlock width={60} height={10} isDark={isDark} />
+        <ShimmerBlock width={80} height={16} isDark={isDark} style={{ marginTop: 4 }} />
       </View>
-      <View style={{ flex: 1 }}>
-        <ShimmerLine width={40} height={12} borderRadius={4} style={{ marginBottom: 6 }} />
-        <ShimmerLine width={100} height={16} borderRadius={6} />
+      <View style={styles.cardColumn}>
+        <ShimmerBlock width={40} height={10} isDark={isDark} />
+        <ShimmerBlock width={70} height={16} isDark={isDark} style={{ marginTop: 4 }} />
       </View>
-    </View>
-    <View style={{ gap: 16 }}>
-      <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-        <ShimmerLine width={100} height={16} borderRadius={4} />
-        <ShimmerLine width={120} height={24} borderRadius={4} />
-      </View>
-      <View style={{ backgroundColor: 'rgba(36, 38, 43, 0.5)', borderRadius: 10, padding: 12, gap: 6 }}>
-        <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-          <ShimmerLine width={80} height={14} borderRadius={4} />
-          <ShimmerLine width={100} height={14} borderRadius={4} />
-        </View>
+      <View style={styles.cardColumn}>
+        <ShimmerBlock width={50} height={10} isDark={isDark} />
+        <ShimmerBlock width={80} height={16} isDark={isDark} style={{ marginTop: 4 }} />
       </View>
     </View>
   </View>
 );
 
-const ShimmerSectionCard = () => (
-  <View style={[styles.sectionCard, { backgroundColor: '#000000', borderColor: '#24262B' }]}>
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 16 }}>
-      <ShimmerLine width={18} height={18} borderRadius={4} />
-      <ShimmerLine width={120} height={20} borderRadius={6} />
+const ShimmerTotalCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.totalCard, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 16, borderRadius: 7, borderWidth: 1 }]}>
+    <ShimmerBlock width={80} height={14} isDark={isDark} />
+    <ShimmerBlock width={120} height={24} isDark={isDark} style={{ marginTop: 4 }} />
+  </View>
+);
+
+const ShimmerClientCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 14, borderRadius: 7, borderWidth: 1 }]}>
+    <View style={styles.cardHeader}>
+      <ShimmerBlock width={16} height={16} isDark={isDark} borderRadius={8} />
+      <ShimmerBlock width={100} height={14} isDark={isDark} />
     </View>
-    <ShimmerLine width="100%" height={100} borderRadius={8} />
+    <View style={styles.infoRow}>
+      <ShimmerBlock width={14} height={14} isDark={isDark} borderRadius={7} style={{ marginRight: 6 }} />
+      <ShimmerBlock width={45} height={12} isDark={isDark} style={{ marginRight: 4 }} />
+      <ShimmerBlock width={120} height={12} isDark={isDark} />
+    </View>
+    <View style={[styles.infoRow, { marginTop: 8 }]}>
+      <ShimmerBlock width={14} height={14} isDark={isDark} borderRadius={7} style={{ marginRight: 6 }} />
+      <ShimmerBlock width={45} height={12} isDark={isDark} style={{ marginRight: 4 }} />
+      <ShimmerBlock width={150} height={12} isDark={isDark} />
+    </View>
+    <View style={[styles.infoRow, { marginTop: 8 }]}>
+      <ShimmerBlock width={14} height={14} isDark={isDark} borderRadius={7} style={{ marginRight: 6 }} />
+      <ShimmerBlock width={50} height={12} isDark={isDark} style={{ marginRight: 4 }} />
+      <ShimmerBlock width={130} height={12} isDark={isDark} />
+    </View>
+  </View>
+);
+
+const ShimmerItemsCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 14, borderRadius: 7, borderWidth: 1, overflow: 'hidden' }]}>
+    <View style={styles.cardHeader}>
+      <ShimmerBlock width={16} height={16} isDark={isDark} borderRadius={8} />
+      <ShimmerBlock width={80} height={14} isDark={isDark} />
+      <ShimmerBlock width={50} height={10} isDark={isDark} />
+    </View>
+    
+    <View style={[styles.tableHeader, { marginBottom: 8 }]}>
+      <ShimmerBlock width={120} height={10} isDark={isDark} />
+      <ShimmerBlock width={40} height={10} isDark={isDark} />
+      <ShimmerBlock width={60} height={10} isDark={isDark} />
+      <ShimmerBlock width={70} height={10} isDark={isDark} />
+    </View>
+    
+    {[1, 2, 3].map((i) => (
+      <View key={i} style={[styles.itemRow, { borderBottomWidth: 0, marginBottom: 12, overflow: 'hidden' }]}>
+        <View style={[styles.colItem, { overflow: 'hidden' }]}>
+          <ShimmerBlock width={150} height={14} isDark={isDark} />
+          <ShimmerBlock width={100} height={11} isDark={isDark} style={{ marginTop: 4 }} />
+        </View>
+        <View style={[styles.colQty, { alignItems: 'center' }]}>
+          <ShimmerBlock width={30} height={14} isDark={isDark} />
+        </View>
+        <View style={[styles.colPrice, { alignItems: 'flex-end' }]}>
+          <ShimmerBlock width={70} height={14} isDark={isDark} />
+        </View>
+        <View style={[styles.colTotal, { alignItems: 'flex-end' }]}>
+          <ShimmerBlock width={80} height={14} isDark={isDark} />
+        </View>
+      </View>
+    ))}
+    
+    <View style={[styles.totalsContainer, { marginTop: 12, paddingTop: 12 }]}>
+      <View style={styles.totalRow}>
+        <ShimmerBlock width={60} height={12} isDark={isDark} />
+        <ShimmerBlock width={80} height={12} isDark={isDark} />
+      </View>
+      <View style={[styles.totalRow, { marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: isDark ? '#333333' : '#E5E5E5' }]}>
+        <ShimmerBlock width={80} height={14} isDark={isDark} />
+        <ShimmerBlock width={100} height={18} isDark={isDark} />
+      </View>
+    </View>
+  </View>
+);
+
+const ShimmerNotesCard = ({ isDark }: { isDark: boolean }) => (
+  <View style={[styles.card, { backgroundColor: isDark ? '#0A0A0A' : '#FFFFFF', borderColor: isDark ? '#333333' : '#E5E5E5', marginHorizontal: 16, marginBottom: 12, padding: 14, borderRadius: 7, borderWidth: 1 }]}>
+    <View style={styles.cardHeader}>
+      <ShimmerBlock width={16} height={16} isDark={isDark} borderRadius={8} />
+      <ShimmerBlock width={60} height={14} isDark={isDark} />
+    </View>
+    <ShimmerBlock width="100%" height={50} isDark={isDark} />
   </View>
 );
 
 export default function QuotationDetailScreen() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { width } = useWindowDimensions();
-  const isSmallScreen = width < 375;
+  const { colors, isDark } = useTheme();
+  const insets = useSafeAreaInsets();
   
   const [quotation, setQuotation] = useState<Quotation | null>(null);
   const [loading, setLoading] = useState(true);
-  const [downloadingPDF, setDownloadingPDF] = useState(false);
-  const [convertingToInvoice, setConvertingToInvoice] = useState(false);
-  const [sendingEmail, setSendingEmail] = useState(false);
-  const [showActionsModal, setShowActionsModal] = useState(false);
-  const [showStatusModal, setShowStatusModal] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showMenuModal, setShowMenuModal] = useState(false);
+  const [showTemplateModal, setShowTemplateModal] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [showSuccessModal, setShowSuccessModal] = useState(false);
-  const [successMessage, setSuccessMessage] = useState('');
+  const [showStatusModal, setShowStatusModal] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [convertingToInvoice, setConvertingToInvoice] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [selectedStatus, setSelectedStatus] = useState('');
-  const [updating, setUpdating] = useState(false);
-  const [hasMediaPermission, setHasMediaPermission] = useState(false);
+  
+  const fadeAnim = useRef(new Animated.Value(0)).current;
 
-  // Network state
-  const [isConnected, setIsConnected] = useState<boolean>(true);
-  const [showNetworkAlert, setShowNetworkAlert] = useState(false);
-  const [networkAlertType, setNetworkAlertType] = useState<'error' | 'success'>('error');
-  const networkAlertAnim = useRef(new Animated.Value(0)).current;
-
-  // Check and request media permissions
-  useEffect(() => {
-    const checkPermissions = async () => {
-      if (Platform.OS === 'web') {
-        setHasMediaPermission(true);
-        return;
-      }
-      
-      try {
-        const { status } = await MediaLibrary.requestPermissionsAsync();
-        setHasMediaPermission(status === 'granted');
-      } catch (error) {
-        console.warn('Media library permission error:', error);
-        setHasMediaPermission(false);
-      }
-    };
+  // Find quotation in global cache
+  const findQuotationInGlobalCache = () => {
+    if (cachedQuotationId === id && cachedQuotation) {
+      setQuotation(cachedQuotation);
+      setLoading(false);
+      return true;
+    }
     
-    checkPermissions();
-  }, []);
-
-  // Network status monitoring
-  useEffect(() => {
-    const unsubscribe = NetInfo.addEventListener(state => {
-      const newIsConnected = state.isConnected;
-      
-      if (newIsConnected !== isConnected) {
-        if (!newIsConnected) {
-          showNetworkMessage('error');
-        } else {
-          showNetworkMessage('success');
-          setTimeout(() => {
-            fetchQuotation();
-          }, 1500);
-        }
+    if (globalQuotationsCache.length > 0) {
+      const found = globalQuotationsCache.find(q => q.id === id);
+      if (found) {
+        setQuotation(found);
+        cachedQuotation = found;
+        cachedQuotationId = id;
+        setLoading(false);
+        return true;
       }
-      
-      setIsConnected(newIsConnected);
-    });
-
-    return () => unsubscribe();
-  }, [isConnected]);
-
-  const showNetworkMessage = (type: 'error' | 'success') => {
-    setShowNetworkAlert(true);
-    setNetworkAlertType(type);
+    }
     
-    Animated.timing(networkAlertAnim, {
-      toValue: 1,
-      duration: 300,
-      useNativeDriver: true,
-    }).start();
-    
-    if (type === 'success') {
-      setTimeout(() => {
-        hideNetworkMessage();
-      }, 3000);
+    return false;
+  };
+
+  // Load from AsyncStorage cache
+  const loadFromAsyncStorage = async () => {
+    try {
+      const cacheKey = `@cache:quotation:${id}`;
+      const cached = await AsyncStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        setQuotation(parsed);
+        cachedQuotation = parsed;
+        cachedQuotationId = id;
+        setLoading(false);
+        console.log('✅ Loaded quotation from AsyncStorage');
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('Error loading from AsyncStorage:', error);
+      return false;
     }
   };
 
-  const hideNetworkMessage = () => {
-    Animated.timing(networkAlertAnim, {
-      toValue: 0,
-      duration: 300,
-      useNativeDriver: true,
-    }).start(() => {
-      setShowNetworkAlert(false);
-    });
-  };
+  // Fetch from Supabase
+  const fetchFromSupabase = async () => {
+    try {
+      const networkState = await NetInfo.fetch();
+      if (!networkState.isConnected) {
+        console.log('📡 Offline - cannot fetch from Supabase');
+        return false;
+      }
+      
+      console.log('🌐 Fetching quotation from Supabase...');
+      
+      const response = await fetch(
+        `${SUPABASE_URL}/rest/v1/quotations?id=eq.${id}&select=*`,
+        {
+          headers: {
+            'apikey': SUPABASE_KEY,
+            'Authorization': `Bearer ${SUPABASE_KEY}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
 
-  const renderNetworkAlert = () => {
-    if (!showNetworkAlert) return null;
-
-    const isError = networkAlertType === 'error';
-    const backgroundColor = isError ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    const borderColor = isError ? 'rgba(239, 68, 68, 0.3)' : 'rgba(16, 185, 129, 0.3)';
-    const iconColor = isError ? '#ef4444' : '#10b981';
-    const iconName = isError ? 'wifi-slash' : 'wifi';
-    const title = isError ? 'No Network Connection' : 'Connection Restored';
-    const message = isError ? 'Check your internet connection' : 'Syncing with server...';
-
-    return (
-      <Animated.View 
-        style={[
-          styles.networkAlert,
-          {
-            backgroundColor,
-            borderColor,
-            opacity: networkAlertAnim,
-            transform: [{
-              translateY: networkAlertAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [-20, 0]
-              })
-            }]
+      if (!response.ok) throw new Error('Failed to fetch quotation');
+      
+      const data = await response.json();
+      if (data && data.length > 0) {
+        const quotationData = data[0];
+        let items: QuotationItem[] = [];
+        
+        try {
+          const rawItems = typeof quotationData.items === 'string' 
+            ? JSON.parse(quotationData.items) 
+            : quotationData.items;
+          
+          if (Array.isArray(rawItems)) {
+            items = rawItems.map((item, idx) => {
+              const descriptionText = item.description || item.name || 'Item';
+              const itemName = item.name || descriptionText;
+              
+              return {
+                name: itemName,
+                description: descriptionText,
+                quantity: Number(item.quantity) || 1,
+                unit_price: Number(item.unit_price) || Number(item.price) || 0,
+                total: Number(item.total) || (Number(item.quantity) * (Number(item.unit_price) || Number(item.price))) || 0,
+                id: item.id || idx.toString(),
+              };
+            });
           }
-        ]}
-      >
-        <View style={styles.networkAlertContent}>
-          <View style={[styles.networkAlertIcon, { backgroundColor: `${iconColor}20` }]}>
-            <Icon name={iconName} size={16} color={iconColor} />
-          </View>
-          <View style={styles.networkAlertText}>
-            <Text style={[styles.networkAlertTitle, { color: iconColor }]}>
-              {title}
-            </Text>
-            <Text style={styles.networkAlertMessage}>
-              {message}
-            </Text>
-          </View>
-          <TouchableOpacity 
-            onPress={hideNetworkMessage}
-            style={[styles.networkAlertClose, { backgroundColor: `${iconColor}20` }]}
-          >
-            <Icon name="xmark" size={14} color={iconColor} />
-          </TouchableOpacity>
-        </View>
-      </Animated.View>
-    );
+        } catch (err) {
+          console.error('Error parsing items:', err);
+        }
+        
+        const calculatedSubtotal = items.reduce((sum, item) => sum + item.total, 0);
+        const calculatedTotal = calculatedSubtotal - (Number(quotationData.discount) || 0);
+        
+        const quotationObj = { 
+          ...quotationData, 
+          items,
+          subtotal: Number(quotationData.subtotal) || calculatedSubtotal,
+          discount: Number(quotationData.discount) || 0,
+          total: Number(quotationData.total) || calculatedTotal,
+          status: quotationData.status || 'draft'
+        };
+        
+        setQuotation(quotationObj);
+        setSelectedStatus(quotationObj.status);
+        await AsyncStorage.setItem(`@cache:quotation:${id}`, JSON.stringify(quotationObj));
+        cachedQuotation = quotationObj;
+        cachedQuotationId = id;
+        setError(null);
+        console.log('✅ Quotation loaded from Supabase');
+        return true;
+      } else {
+        setError('notfound');
+        return false;
+      }
+    } catch (err) {
+      console.error('Error fetching quotation:', err);
+      return false;
+    }
   };
 
-  // Fetch quotation details from Supabase
-  const fetchQuotation = async () => {
-    if (!id) return;
+  // Main load function
+  const loadQuotation = async () => {
+    setLoading(true);
+    setError(null);
     
+    // STEP 1: Try memory cache
+    const foundInMemory = findQuotationInGlobalCache();
+    if (foundInMemory) {
+      console.log('✅ Found quotation in memory cache');
+      setLoading(false);
+      const networkState = await NetInfo.fetch();
+      if (networkState.isConnected) {
+        fetchFromSupabase();
+      }
+      return;
+    }
+    
+    // STEP 2: Try AsyncStorage
+    const foundInStorage = await loadFromAsyncStorage();
+    if (foundInStorage) {
+      console.log('✅ Found quotation in AsyncStorage');
+      setLoading(false);
+      const networkState = await NetInfo.fetch();
+      if (networkState.isConnected) {
+        fetchFromSupabase();
+      }
+      return;
+    }
+    
+    // STEP 3: Fetch from network
     const networkState = await NetInfo.fetch();
     if (!networkState.isConnected) {
-      showNetworkMessage('error');
+      setError('offline');
       setLoading(false);
       return;
     }
     
+    await fetchFromSupabase();
+    setLoading(false);
+  };
+
+  const onRefresh = async () => {
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      Alert.alert('No Connection', 'Please check your internet connection.');
+      setRefreshing(false);
+      return;
+    }
+    setRefreshing(true);
+    await fetchFromSupabase();
+    setRefreshing(false);
+  };
+
+  useEffect(() => {
+    if (id) {
+      loadQuotation();
+      Animated.timing(fadeAnim, {
+        toValue: 1,
+        duration: 500,
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [id]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (id && quotation) {
+        console.log('📍 Quotation detail focused');
+        NetInfo.fetch().then(networkState => {
+          if (networkState.isConnected) {
+            fetchFromSupabase();
+          }
+        });
+      }
+      return () => {};
+    }, [id, quotation])
+  );
+
+  const updateQuotationStatus = async (newStatus: Quotation['status']) => {
+    if (!quotation) return;
+    
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      Alert.alert('No Connection', 'Please check your internet connection to update status.');
+      return;
+    }
+    
+    Alert.alert(
+      'Update Status',
+      `Update quotation to ${newStatus.toUpperCase()}?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Confirm',
+          onPress: async () => {
+            try {
+              setUpdatingStatus(true);
+              await fetch(`${SUPABASE_URL}/rest/v1/quotations?id=eq.${quotation.id}`, {
+                method: 'PATCH',
+                headers: {
+                  'apikey': SUPABASE_KEY,
+                  'Authorization': `Bearer ${SUPABASE_KEY}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ status: newStatus }),
+              });
+              const updatedQuotation = { ...quotation, status: newStatus };
+              setQuotation(updatedQuotation);
+              setSelectedStatus(newStatus);
+              await AsyncStorage.setItem(`@cache:quotation:${quotation.id}`, JSON.stringify(updatedQuotation));
+              if (cachedQuotationId === quotation.id) cachedQuotation = updatedQuotation;
+              const globalIndex = globalQuotationsCache.findIndex(q => q.id === quotation.id);
+              if (globalIndex !== -1) {
+                globalQuotationsCache[globalIndex] = updatedQuotation;
+              }
+              setShowStatusModal(false);
+              setShowSuccessModal(true);
+              setTimeout(() => setShowSuccessModal(false), 2000);
+            } catch (err) {
+              Alert.alert('Error', 'Failed to update status');
+            } finally {
+              setUpdatingStatus(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const convertToInvoice = async () => {
+    if (!quotation) return;
+    
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      Alert.alert('No Connection', 'Please check your internet connection to convert.');
+      return;
+    }
+    
+    Alert.alert(
+      'Convert to Invoice',
+      `Create an invoice from quotation ${quotation.quotation_number}?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Confirm',
+          onPress: async () => {
+            try {
+              setConvertingToInvoice(true);
+              
+              const year = new Date().getFullYear().toString().slice(-2);
+              const month = (new Date().getMonth() + 1).toString().padStart(2, '0');
+              const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
+              const invoiceNumber = `INV-${year}${month}-${random}`;
+              
+              const invoiceData = {
+                invoice_number: invoiceNumber,
+                client_name: quotation.client_name,
+                client_email: quotation.client_email,
+                client_phone: quotation.client_phone,
+                client_address: quotation.client_address,
+                issue_date: new Date().toISOString().split('T')[0],
+                due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+                items: quotation.items,
+                subtotal: quotation.subtotal,
+                discount: quotation.discount,
+                total: quotation.total,
+                notes: quotation.notes,
+                status: 'pending',
+                quotation_id: quotation.id,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              };
+
+              const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices`, {
+                method: 'POST',
+                headers: {
+                  'apikey': SUPABASE_KEY,
+                  'Authorization': `Bearer ${SUPABASE_KEY}`,
+                  'Content-Type': 'application/json',
+                  'Prefer': 'return=representation',
+                },
+                body: JSON.stringify(invoiceData),
+              });
+
+              if (response.ok) {
+                const newInvoice = await response.json();
+                setShowMenuModal(false);
+                setShowSuccessModal(true);
+                setTimeout(() => {
+                  setShowSuccessModal(false);
+                  router.push({ pathname: '/invoice-detail', params: { id: newInvoice[0]?.id } });
+                }, 2000);
+              } else {
+                throw new Error('Conversion failed');
+              }
+            } catch (err) {
+              Alert.alert('Error', 'Failed to convert to invoice');
+            } finally {
+              setConvertingToInvoice(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const deleteQuotation = async () => {
+    if (!quotation) return;
+    
+    const networkState = await NetInfo.fetch();
+    if (!networkState.isConnected) {
+      Alert.alert('No Connection', 'Please check your internet connection to delete.');
+      return;
+    }
+    
+    setDeleting(true);
     try {
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/quotations?id=eq.${id}`, {
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/quotations?id=eq.${quotation.id}`, {
+        method: 'DELETE',
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -307,109 +604,86 @@ export default function QuotationDetailScreen() {
         },
       });
 
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-
-      const data = await response.json();
-      if (data && data.length > 0) {
-        setQuotation(data[0]);
-        setSelectedStatus(data[0].status);
+      if (response.ok) {
+        await AsyncStorage.removeItem(`@cache:quotation:${quotation.id}`);
+        if (cachedQuotationId === quotation.id) {
+          cachedQuotation = null;
+          cachedQuotationId = null;
+        }
+        const globalIndex = globalQuotationsCache.findIndex(q => q.id === quotation.id);
+        if (globalIndex !== -1) {
+          globalQuotationsCache.splice(globalIndex, 1);
+        }
+        
+        setShowDeleteModal(false);
+        setShowSuccessModal(true);
+        setTimeout(() => {
+          setShowSuccessModal(false);
+          router.replace('/');
+        }, 2000);
       } else {
-        Alert.alert('Error', 'Quotation not found');
-        router.back();
+        throw new Error('Failed to delete quotation');
       }
-    } catch (error) {
-      console.error('Error fetching quotation:', error);
-      Alert.alert('Error', 'Failed to load quotation details');
+    } catch (err) {
+      Alert.alert('Error', 'Failed to delete quotation. Please try again.');
     } finally {
-      setLoading(false);
+      setDeleting(false);
     }
   };
 
-  useEffect(() => {
-    fetchQuotation();
-  }, [id]);
-
   const formatCurrency = (amount: number) => {
-    return `KES ${amount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}`;
+    const safeAmount = Number(amount) || 0;
+    return `KES ${safeAmount.toLocaleString('en-KE', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
   };
 
   const formatDate = (dateString: string) => {
-    return new Date(dateString).toLocaleDateString('en-KE', {
-      weekday: 'short',
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-    });
-  };
-
-  const getStatusColor = (status: string) => {
-    switch (status.toLowerCase()) {
-      case 'accepted':
-        return { color: '#10b981', bg: 'rgba(16, 185, 129, 0.1)', text: 'Accepted' };
-      case 'pending':
-        return { color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.1)', text: 'Pending' };
-      case 'rejected':
-        return { color: '#ef4444', bg: 'rgba(239, 68, 68, 0.1)', text: 'Rejected' };
-      case 'draft':
-        return { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Draft' };
-      case 'cancelled':
-        return { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Cancelled' };
-      case 'expired':
-        return { color: '#64748b', bg: 'rgba(100, 116, 139, 0.1)', text: 'Expired' };
-      default:
-        return { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Unknown' };
+    try {
+      const date = new Date(dateString);
+      return date.toLocaleDateString('en-KE', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      });
+    } catch (error) {
+      return dateString;
     }
   };
 
-  const getDaysUntilExpiry = () => {
-    if (!quotation) return 0;
-    const expiryDate = new Date(quotation.valid_until);
-    const today = new Date();
-    const diffTime = expiryDate.getTime() - today.getTime();
-    return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  const getStatusStyle = (status: string) => {
+    const s = status.toLowerCase();
+    if (s === 'accepted') return { color: colors.success, bg: `${colors.success}15`, border: colors.success, icon: 'check-circle' };
+    if (s === 'pending') return { color: colors.warning, bg: `${colors.warning}15`, border: colors.warning, icon: 'clock' };
+    if (s === 'rejected') return { color: colors.error, bg: `${colors.error}15`, border: colors.error, icon: 'times-circle' };
+    if (s === 'expired') return { color: colors.error, bg: `${colors.error}15`, border: colors.error, icon: 'exclamation-triangle' };
+    return { color: colors.textMuted, bg: 'transparent', border: colors.border, icon: 'file' };
   };
 
-  const isQuotationExpired = () => {
-    if (!quotation) return false;
-    return getDaysUntilExpiry() < 0;
-  };
-
-  const showSuccess = (message: string) => {
-    setSuccessMessage(message);
-    setShowSuccessModal(true);
-  };
-
-  // Generate PDF from quotation data
-  const generateQuotationHTML = () => {
-    if (!quotation) return '';
+  const generateQuotationHTML = (quotationData: Quotation, theme: 'default' | 'modern') => {
+    const statusStyle = getStatusStyle(quotationData.status);
     
-    const itemsHTML = quotation.items.map((item, index) => `
+    const themeColors = theme === 'default' 
+      ? { primary: '#001F3D', secondary: '#4ea8de', accent: '#001F3D' }
+      : { primary: '#000000', secondary: '#6B7280', accent: '#000000' };
+    
+    const subtotal = quotationData.subtotal || quotationData.items.reduce((sum, item) => sum + item.total, 0);
+    const discount = quotationData.discount || 0;
+    const total = subtotal - discount;
+
+    const itemsHTML = quotationData.items.map((item, index) => `
       <tr>
-        <td style="padding: 10px; border: 1px solid #ddd; text-align: center;">${index + 1}</td>
-        <td style="padding: 10px; border: 1px solid #ddd;">${item.description || ''}</td>
-        <td style="padding: 10px; border: 1px solid #ddd; text-align: center;">${item.quantity || 0}</td>
-        <td style="padding: 10px; border: 1px solid #ddd; text-align: right;">KES ${(item.price || 0).toLocaleString('en-KE', { minimumFractionDigits: 2 })}</td>
-        <td style="padding: 10px; border: 1px solid #ddd; text-align: right;">KES ${(item.total || 0).toLocaleString('en-KE', { minimumFractionDigits: 2 })}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: center; font-size: 13px;">${index + 1}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; font-size: 13px;">
+          <strong>${item.name}</strong>
+          ${item.description && item.description !== item.name ? `<br><span style="font-size: 11px; color: #666;">${item.description}</span>` : ''}
+        </td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: center; font-size: 13px;">${item.quantity}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: right; font-size: 13px;">${formatCurrency(item.unit_price)}</td>
+        <td style="padding: 12px; border: 1px solid #ddd; text-align: right; font-size: 13px; font-weight: bold;">${formatCurrency(item.total)}</td>
       </tr>
     `).join('');
-
-    const termsHTML = quotation.terms && quotation.terms.length > 0 ? `
-      <div class="terms-section">
-        <div class="terms-title">Terms & Conditions</div>
-        <ul class="terms-list">
-          ${quotation.terms.map((term: string) => `<li>${term}</li>`).join('')}
-        </ul>
-      </div>
-    ` : '';
-
-    const notesHTML = quotation.notes ? `
-      <div class="notes-section">
-        <div class="notes-title">Notes</div>
-        <div>${quotation.notes.replace(/\n/g, '<br>')}</div>
-      </div>
-    ` : '';
 
     return `
       <!DOCTYPE html>
@@ -417,40 +691,42 @@ export default function QuotationDetailScreen() {
       <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Quotation #${quotation.quotation_number}</title>
+        <title>Quotation #${quotationData.quotation_number}</title>
+        <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css" rel="stylesheet">
         <style>
           * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { font-family: Arial, sans-serif; margin: 0; padding: 20px; background-color: #f4f4f4; }
-          .container { width: 800px; background: #fff; margin: 20px auto; padding: 20px; box-shadow: 0 0 10px rgba(0,0,0,0.1); position: relative; }
-          .header { position: relative; padding: 20px; }
-          .header::before { content: ""; position: absolute; top: 0; left: 0; width: 70%; height: 80px; background: rgba(0,31,61,1); clip-path: polygon(0 0, 100% 0, 85% 100%, 0% 100%); }
-          .header::after { content: ""; position: absolute; top: 0; right: 0; width: 60%; height: 80px; background: #C3B1E1; clip-path: polygon(15% 0, 100% 0, 100% 100%, 0 100%); }
+          body { font-family: Arial, sans-serif; margin: 0; padding: 40px; background-color: #f4f4f4; }
+          .container { width: 100%; max-width: 900px; background: #fff; margin: 0 auto; padding: 30px; box-shadow: 0 0 10px rgba(0, 0, 0, 0.1); position: relative; }
+          .header { position: relative; padding: 20px; margin-bottom: 20px; }
+          .header::before { content: ""; position: absolute; top: 0; left: 0; width: 70%; height: 100px; background: ${themeColors.primary}; clip-path: polygon(0 0, 100% 0, 85% 100%, 0% 100%); }
+          .header::after { content: ""; position: absolute; top: 0; right: 0; width: 60%; height: 100px; background: ${themeColors.secondary}; clip-path: polygon(15% 0, 100% 0, 100% 100%, 0 100%); }
           .header-content { position: relative; display: flex; justify-content: space-between; align-items: center; z-index: 2; }
-          .logo { font-size: 24px; font-weight: bold; color: white; position: relative; padding-left: 20px; }
-          .company-info { text-align: right; color: white; position: relative; padding-right: 20px; font-size: 14px; }
-          .quotation-title { background: rgba(0,31,61,1); color: #fff; padding: 10px; text-align: center; font-size: 24px; margin: 20px 0; }
-          .details { display: flex; justify-content: space-between; margin-bottom: 20px; }
-          .client-info { flex: 1; }
+          .logo { font-size: 28px; font-weight: bold; color: white; position: relative; padding-left: 20px; }
+          .company-info { text-align: right; color: white; position: relative; padding-right: 20px; font-size: 14px; line-height: 1.5; }
+          .quotation-title { background: ${themeColors.primary}; color: #fff; padding: 15px; text-align: center; font-size: 28px; font-weight: bold; margin: 20px 0; }
+          .details { display: flex; justify-content: space-between; margin-bottom: 30px; }
+          .bill-to { flex: 1; }
           .quotation-details { flex: 1; text-align: right; }
           .details strong { font-size: 14px; }
-          .details p { margin: 5px 0; font-size: 14px; }
-          .table-container { width: 100%; margin-bottom: 20px; }
+          .details p { margin: 8px 0; font-size: 14px; }
+          .table-container { width: 100%; margin-bottom: 30px; overflow-x: auto; }
           table { width: 100%; border-collapse: collapse; }
-          th { background: black; color: #fff; padding: 10px; text-align: center; font-size: 14px; border: 1px solid #ddd; }
-          td { padding: 10px; border: 1px solid #ddd; text-align: center; font-size: 14px; }
-          .total-row { font-weight: bold; background: #f4f4f4; }
-          .total { text-align: right; margin-top: 20px; font-size: 16px; font-weight: bold; }
-          .footer { position: relative; margin-top: 30px; height: 60px; display: flex; align-items: center; justify-content: space-between; color: white; font-weight: bold; padding: 0 20px; z-index: 2; overflow: hidden; }
-          .footer::before { content: ""; position: absolute; left: 0; width: 70%; height: 100%; background: #C3B1E1; clip-path: polygon(0 0, 100% 0, 85% 100%, 0% 100%); z-index: -1; }
-          .footer::after { content: ""; position: absolute; right: 0; width: 50%; height: 100%; background: rgba(0,31,61,1); clip-path: polygon(15% 0, 100% 0, 100% 100%, 0 100%); z-index: -1; }
-          .footer-left, .footer-right { position: relative; font-size: 14px; padding: 0 20px; }
-          .notes-section { margin-top: 20px; padding: 15px; background: #f8f9fa; border-left: 4px solid #f59e0b; font-size: 14px; }
-          .notes-title { font-weight: bold; margin-bottom: 8px; color: #92400e; }
-          .terms-section { margin-top: 20px; padding: 15px; background: #f0f9ff; border-left: 4px solid #C3B1E1; font-size: 14px; }
-          .terms-title { font-weight: bold; margin-bottom: 8px; color: #C3B1E1; }
-          .terms-list { padding-left: 20px; }
-          .terms-list li { margin-bottom: 5px; }
-          @media print { body { padding: 0; background: white; } .container { box-shadow: none; margin: 0; width: 100%; } }
+          th { background: ${themeColors.primary}; color: #fff; padding: 14px 12px; text-align: center; font-size: 14px; font-weight: bold; border: 1px solid #ddd; }
+          td { padding: 12px; border: 1px solid #ddd; text-align: center; font-size: 13px; }
+          .total-row { font-weight: bold; background: #f9fafb; }
+          .total-section { text-align: right; margin-top: 20px; padding-top: 20px; border-top: 2px solid #ddd; }
+          .total-row-custom { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+          .total-label { font-size: 16px; font-weight: bold; margin-right: 20px; }
+          .total-amount { font-size: 20px; font-weight: bold; color: ${themeColors.secondary}; }
+          .notes-section { margin: 20px 0; padding: 15px; background: #fef3c7; border-left: 4px solid #f59e0b; }
+          .notes-title { font-size: 14px; font-weight: bold; margin-bottom: 8px; color: #92400e; }
+          .notes-text { font-size: 13px; line-height: 1.5; color: #374151; }
+          .footer { position: relative; margin-top: 40px; height: 80px; display: flex; align-items: center; justify-content: space-between; color: white; font-weight: bold; padding: 0 20px; z-index: 2; overflow: hidden; }
+          .footer::before { content: ""; position: absolute; left: 0; width: 70%; height: 100%; background: ${themeColors.secondary}; clip-path: polygon(0 0, 100% 0, 85% 100%, 0% 100%); z-index: -1; }
+          .footer::after { content: ""; position: absolute; right: 0; width: 50%; height: 100%; background: ${themeColors.primary}; clip-path: polygon(15% 0, 100% 0, 100% 100%, 0 100%); z-index: -1; }
+          .footer-left, .footer-right { position: relative; font-size: 13px; padding: 0 20px; }
+          .status-badge { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 9999px; font-size: 13px; font-weight: 600; background: ${statusStyle.bg}; color: ${statusStyle.color}; border: 1px solid ${statusStyle.border}; margin-bottom: 20px; }
+          @media print { body { padding: 0; background: white; } .container { box-shadow: none; margin: 0; width: 100%; padding: 20px; } }
         </style>
       </head>
       <body>
@@ -458,1652 +734,809 @@ export default function QuotationDetailScreen() {
           <div class="header">
             <div class="header-content">
               <div class="logo">Aksa Genset Services</div>
-              <div class="company-info">
-                P.O. Box 65516-00600, Nairobi <br>
-                Phone: 0722222257 <br>
-                Contact: Mr. Peter Kamau
-              </div>
+              <div class="company-info">P.O. Box 65516-00600, Nairobi <br> Phone: 0722222257 <br> Contact: Mr. Peter Kamau</div>
             </div>
           </div>
-          
+          <div class="status-badge"><i class="fas fa-${statusStyle.icon}" style="font-size: 12px;"></i><span>${quotationData.status.toUpperCase()}</span></div>
           <div class="quotation-title">QUOTATION</div>
-          
           <div class="details">
-            <div class="client-info">
-              <p><strong>Bill To:</strong> ${quotation.client_name}</p>
-              ${quotation.client_company ? `<p><strong>Company:</strong> ${quotation.client_company}</p>` : ''}
-              ${quotation.client_email ? `<p><strong>Email:</strong> ${quotation.client_email}</p>` : ''}
-              ${quotation.client_phone ? `<p><strong>Phone:</strong> ${quotation.client_phone}</p>` : ''}
-              ${quotation.client_address ? `<p><strong>Address:</strong> ${quotation.client_address}</p>` : ''}
+            <div class="bill-to">
+              <p><strong>Bill To:</strong> ${quotationData.client_name || 'Client Name'}</p>
+              ${quotationData.client_email ? `<p><strong>Email:</strong> ${quotationData.client_email}</p>` : ''}
+              ${quotationData.client_phone ? `<p><strong>Phone:</strong> ${quotationData.client_phone}</p>` : ''}
+              ${quotationData.client_address ? `<p><strong>Address:</strong> ${quotationData.client_address}</p>` : ''}
             </div>
-            
             <div class="quotation-details">
-              <p><strong>Quotation No:</strong> ${quotation.quotation_number}</p>
-              <p><strong>Date:</strong> ${formatDate(quotation.issue_date)}</p>
-              <p><strong>Valid Until:</strong> ${formatDate(quotation.valid_until)}</p>
-              <p><strong>Status:</strong> ${quotation.status.toUpperCase()}</p>
+              <p><strong>Quotation No:</strong> ${quotationData.quotation_number}</p>
+              <p><strong>Date:</strong> ${formatDate(quotationData.issue_date)}</p>
+              <p><strong>Valid Until:</strong> ${formatDate(quotationData.valid_until)}</p>
             </div>
           </div>
-          
           <div class="table-container">
             <table>
               <thead>
-                <tr><th>#</th><th>Description</th><th>Quantity</th><th>Unit Price (Ksh)</th><th>Total Price (Ksh)</th></tr>
+                <tr><th style="width: 5%;">#</th><th style="width: 55%;">Item</th><th style="width: 10%;">Qty</th><th style="width: 15%;">Unit Price (KES)</th><th style="width: 15%;">Total (KES)</th></tr>
               </thead>
               <tbody>
                 ${itemsHTML}
-                ${quotation.discount > 0 ? `
-                  <tr class="total-row">
-                    <td colspan="4" style="text-align: right;"><strong>Subtotal</strong></td>
-                    <td class="amount-cell"><strong>KES ${quotation.subtotal.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</strong></td>
-                  </tr>
-                  <tr class="total-row">
-                    <td colspan="4" style="text-align: right;"><strong>Discount</strong></td>
-                    <td class="amount-cell"><strong>- KES ${quotation.discount.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</strong></td>
-                  </tr>
-                ` : ''}
-                <tr class="total-row">
-                  <td colspan="4" style="text-align: right;"><strong>Total Quoted Amount</strong></td>
-                  <td class="amount-cell"><strong>KES ${quotation.total.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</strong></td>
-                </tr>
+                ${discount > 0 ? `<tr class="total-row"><td colspan="4" style="text-align: right; font-weight: bold;">Subtotal</td><td style="text-align: right; font-weight: bold;">${formatCurrency(subtotal)}</td><tr><tr class="total-row"><td colspan="4" style="text-align: right; font-weight: bold;">Discount</td><td style="text-align: right; font-weight: bold; color: #dc2626;">- ${formatCurrency(discount)}</td></tr>` : ''}
+                <tr class="total-row"><td colspan="4" style="text-align: right; font-size: 16px; font-weight: bold;">Total Amount</td><td style="text-align: right; font-size: 18px; font-weight: bold; color: ${themeColors.secondary};">${formatCurrency(total)}</td></tr>
               </tbody>
             </table>
           </div>
-          
-          ${termsHTML}
-          ${notesHTML}
-          
-          <div class="total"><strong>Thank you for your business!</strong></div>
-          
-          <div class="footer">
-            <div class="footer-left">Contact: info@aksagensetservices.co.ke</div>
-            <div class="footer-right">Phone: 0722222257</div>
-          </div>
+          ${quotationData.notes ? `<div class="notes-section"><div class="notes-title"><i class="fas fa-sticky-note"></i> Notes</div><div class="notes-text">${quotationData.notes.replace(/\n/g, '<br>')}</div></div>` : ''}
+          <div class="total-section"><div class="total-row-custom"><span class="total-label">Thank you for your interest!</span></div></div>
+          <div class="footer"><div class="footer-left">Contact: info@aksagensetservices.co.ke</div><div class="footer-right">Phone: 0722222257</div></div>
         </div>
       </body>
       </html>
     `;
   };
 
-  const generateAndSharePDF = async () => {
+  const handleDownloadPDF = async (theme: 'default' | 'modern') => {
     if (!quotation) return;
     
-    setDownloadingPDF(true);
+    setDownloadingPdf(true);
+    setShowTemplateModal(false);
+    
     try {
-      const html = generateQuotationHTML();
-      const { uri } = await Print.printToFileAsync({ html, base64: false });
-      await Sharing.shareAsync(uri, {
-        mimeType: 'application/pdf',
-        dialogTitle: `Share Quotation ${quotation.quotation_number}`,
-        UTI: 'com.adobe.pdf',
-      });
-      showSuccess('Quotation PDF shared successfully!');
-    } catch (error: any) {
-      console.error('Error generating PDF:', error);
-      Alert.alert('Error', `Failed to generate PDF: ${error.message}`);
+      const htmlContent = generateQuotationHTML(quotation, theme);
+      const { uri } = await Print.printToFileAsync({ html: htmlContent });
+      await Sharing.shareAsync(uri);
+    } catch (err) {
+      Alert.alert('Error', 'Failed to generate PDF');
     } finally {
-      setDownloadingPDF(false);
+      setDownloadingPdf(false);
     }
   };
 
-  const generateAndDownloadPDF = async () => {
+  const shareQuotation = async () => {
     if (!quotation) return;
-    
-    setDownloadingPDF(true);
     try {
-      const html = generateQuotationHTML();
-      const { uri } = await Print.printToFileAsync({ html, base64: false });
-      
-      if (Platform.OS === 'android') {
-        try {
-          if (!hasMediaPermission) {
-            const { status } = await MediaLibrary.requestPermissionsAsync();
-            if (status !== 'granted') throw new Error('Media library permission denied');
-            setHasMediaPermission(true);
-          }
-          const filename = `quotation_${quotation.quotation_number}_${Date.now()}.pdf`;
-          const asset = await MediaLibrary.createAssetAsync(uri);
-          const album = await MediaLibrary.getAlbumAsync('Downloads');
-          if (album) await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-          else await MediaLibrary.createAlbumAsync('Downloads', asset, false);
-          showSuccess('Quotation PDF saved to Downloads!');
-        } catch (error) {
-          await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: `Save Quotation ${quotation.quotation_number}`, UTI: 'com.adobe.pdf' });
-          showSuccess('Use the share dialog to save the PDF!');
-        }
-      } else if (Platform.OS === 'ios') {
-        await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: `Save Quotation ${quotation.quotation_number}`, UTI: 'com.adobe.pdf' });
-        showSuccess('Use the share dialog to save to Files!');
-      } else {
-        if (Platform.OS === 'web') {
-          const response = await fetch(uri);
-          const blob = await response.blob();
-          const url = window.URL.createObjectURL(blob);
-          const link = document.createElement('a');
-          link.href = url;
-          link.download = `quotation_${quotation.quotation_number}.pdf`;
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-          window.URL.revokeObjectURL(url);
-          showSuccess('Quotation PDF downloaded!');
-        }
-      }
-    } catch (error: any) {
-      console.error('Error downloading PDF:', error);
-      if (error.message.includes('permission')) Alert.alert('Permission Required', 'Please grant storage permissions to save the PDF file.', [{ text: 'OK' }]);
-      else Alert.alert('Error', `Failed to download PDF: ${error.message}`);
-    } finally {
-      setDownloadingPDF(false);
-    }
-  };
-
-  const handleAction = async (action: string) => {
-    setShowActionsModal(false);
-    
-    switch (action) {
-      case 'edit':
-        router.push({ pathname: '/edit-quotation', params: { id: quotation?.id } });
-        break;
-      case 'share':
-        await generateAndSharePDF();
-        break;
-      case 'download':
-        await generateAndDownloadPDF();
-        break;
-      case 'duplicate':
-        await handleDuplicate();
-        break;
-      case 'delete':
-        handleDelete();
-        break;
-      case 'change_status':
-        setShowStatusModal(true);
-        break;
-      case 'convert_to_invoice':
-        await handleConvertToInvoice();
-        break;
-      case 'send_email':
-        await handleSendEmail();
-        break;
-      case 'print':
-        await generateAndSharePDF();
-        break;
-    }
-  };
-
-  const handleDuplicate = async () => {
-    if (!quotation) return;
-    
-    try {
-      const year = new Date().getFullYear().toString().slice(-2);
-      const month = (new Date().getMonth() + 1).toString().padStart(2, '0');
-      const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-      const quotationNumber = `QT-${year}${month}-${random}`;
-      
-      const duplicateQuotation = {
-        ...quotation,
-        quotation_number: quotationNumber,
-        status: 'draft',
-        issue_date: new Date().toISOString().split('T')[0],
-        valid_until: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-      
-      delete duplicateQuotation.id;
-      
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/quotations`, {
-        method: 'POST',
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=representation',
-        },
-        body: JSON.stringify(duplicateQuotation),
+      await Share.share({
+        message: `Quotation ${quotation.quotation_number}\nClient: ${quotation.client_name}\nTotal: ${formatCurrency(quotation.total)}\nStatus: ${quotation.status.toUpperCase()}`,
+        title: `Quotation ${quotation.quotation_number}`,
       });
-
-      if (response.ok) {
-        const newQuotation = await response.json();
-        showSuccess('Quotation duplicated successfully!');
-        setTimeout(() => {
-          router.replace({ pathname: '/quotation-detail', params: { id: newQuotation[0]?.id } });
-        }, 1500);
-      } else {
-        throw new Error('Duplicate failed');
-      }
-    } catch (error: any) {
-      Alert.alert('Error', `Failed to duplicate quotation: ${error.message}`);
+    } catch (err) {
+      console.error('Error sharing:', err);
     }
   };
 
-  const handleDelete = () => {
-    if (!quotation) return;
-    
-    Alert.alert(
-      'Delete Quotation',
-      `Are you sure you want to delete quotation ${quotation.quotation_number}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { 
-          text: 'Delete', 
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const response = await fetch(`${SUPABASE_URL}/rest/v1/quotations?id=eq.${quotation.id}`, {
-                method: 'DELETE',
-                headers: {
-                  'apikey': SUPABASE_KEY,
-                  'Authorization': `Bearer ${SUPABASE_KEY}`,
-                  'Prefer': 'return=minimal',
-                },
-              });
-
-              if (response.ok) {
-                showSuccess('Quotation deleted successfully!');
-                setTimeout(() => router.replace('/quotations'), 1500);
-              } else {
-                throw new Error('Delete failed');
-              }
-            } catch (error: any) {
-              Alert.alert('Error', `Failed to delete quotation: ${error.message}`);
-            }
-          }
-        }
-      ]
-    );
-  };
-
-  const handleConvertToInvoice = async () => {
-    if (!quotation) return;
-    
-    setConvertingToInvoice(true);
-    try {
-      const year = new Date().getFullYear().toString().slice(-2);
-      const month = (new Date().getMonth() + 1).toString().padStart(2, '0');
-      const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
-      const invoiceNumber = `INV-${year}${month}-${random}`;
-      
-      const invoiceData = {
-        invoice_number: invoiceNumber,
-        client_name: quotation.client_name,
-        client_email: quotation.client_email,
-        client_phone: quotation.client_phone,
-        client_address: quotation.client_address,
-        issue_date: new Date().toISOString().split('T')[0],
-        due_date: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-        items: quotation.items,
-        subtotal: quotation.subtotal,
-        discount: quotation.discount,
-        total: quotation.total,
-        notes: quotation.notes,
-        status: 'pending',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/invoices`, {
-        method: 'POST',
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=representation',
-        },
-        body: JSON.stringify(invoiceData),
-      });
-
-      if (response.ok) {
-        const newInvoice = await response.json();
-        showSuccess('Quotation converted to invoice successfully!');
-        setTimeout(() => {
-          router.replace({ pathname: '/invoice-detail', params: { id: newInvoice[0]?.id } });
-        }, 1500);
-      } else {
-        throw new Error('Convert to invoice failed');
-      }
-    } catch (error: any) {
-      Alert.alert('Error', `Failed to convert to invoice: ${error.message}`);
-    } finally {
-      setConvertingToInvoice(false);
-    }
-  };
-
-  const handleSendEmail = async () => {
-    if (!quotation) return;
-    
-    setSendingEmail(true);
-    try {
-      const html = generateQuotationHTML();
-      const { uri } = await Print.printToFileAsync({ html, base64: false });
-      
-      const email = quotation.client_email;
-      if (!email) {
-        Alert.alert('Error', 'Client email is required to send quotation');
-        return;
-      }
-      
-      await Sharing.shareAsync(uri, {
-        mimeType: 'application/pdf',
-        dialogTitle: `Email Quotation ${quotation.quotation_number}`,
-        UTI: 'com.adobe.pdf',
-      });
-      
-      showSuccess('Quotation sent via email!');
-    } catch (error: any) {
-      console.error('Email error:', error);
-      Alert.alert('Error', 'Failed to send email');
-    } finally {
-      setSendingEmail(false);
-    }
-  };
-
-  const handleStatusUpdate = async () => {
-    if (!quotation) return;
-    
-    setUpdating(true);
-    try {
-      const updateData = {
-        status: selectedStatus,
-        updated_at: new Date().toISOString(),
-      };
-      
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/quotations?id=eq.${quotation.id}`, {
-        method: 'PATCH',
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-          'Prefer': 'return=representation',
-        },
-        body: JSON.stringify(updateData),
-      });
-
-      if (response.ok) {
-        showSuccess('Status updated successfully!');
-        setShowStatusModal(false);
-        fetchQuotation();
-      } else {
-        throw new Error('Status update failed');
-      }
-    } catch (error: any) {
-      Alert.alert('Error', `Failed to update status: ${error.message}`);
-    } finally {
-      setUpdating(false);
-    }
-  };
-
-  const renderHeader = () => {
-    const status = quotation ? getStatusColor(quotation.status) : { color: '#8E8E93', bg: 'rgba(142, 142, 147, 0.1)', text: 'Loading...' };
-    const isExpired = quotation ? isQuotationExpired() : false;
-    const daysUntilExpiry = quotation ? getDaysUntilExpiry() : 0;
-    
+  // Offline Error Screen
+  if (error === 'offline') {
     return (
-      <View style={[styles.header, isSmallScreen && styles.headerSmall]}>
-        <View style={styles.headerTop}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
-            <Icon name="chevron-left" size={20} color="#C3B1E1" />
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
           </TouchableOpacity>
-          <TouchableOpacity 
-            style={styles.menuButton}
-            onPress={() => setShowActionsModal(true)}
-          >
-            <Icon name="ellipsis-vertical" size={20} color="#C3B1E1" />
-          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Quotation Details</Text>
+          <View style={{ width: 32 }} />
         </View>
-        {!isConnected && (
-          <View style={styles.offlineBadge}>
-            <Icon name="wifi-slash" size={10} color="#ef4444" />
-            <Text style={styles.offlineBadgeText}>Offline Mode</Text>
-          </View>
-        )}
-      </View>
-    );
-  };
-
-  const renderQuotationInfoCard = () => {
-    if (!quotation) return null;
-    
-    const daysUntilExpiry = getDaysUntilExpiry();
-    const isExpired = isQuotationExpired();
-
-    return (
-      <View style={[styles.infoCard, isSmallScreen && styles.infoCardSmall]}>
-        <View style={styles.quotationHeader}>
-          <View style={styles.quotationNumberContainer}>
-            <Icon name="hashtag" size={16} color="#C3B1E1" />
-            <Text style={[styles.quotationNumber, isSmallScreen && styles.quotationNumberSmall]}>
-              {quotation.quotation_number}
-            </Text>
-          </View>
-          
-          <View style={[styles.statusBadge, { backgroundColor: getStatusColor(quotation.status).bg }]}>
-            <Icon name={quotation.status === 'accepted' ? 'check-circle' : 'clock'} size={12} color={getStatusColor(quotation.status).color} />
-            <Text style={[styles.statusText, { color: getStatusColor(quotation.status).color }]}>
-              {getStatusColor(quotation.status).text}
-            </Text>
-            {isExpired && (
-              <Text style={[styles.expiredText, { color: '#ef4444' }]}> • Expired</Text>
-            )}
-          </View>
-        </View>
-        
-        <View style={styles.clientNameContainer}>
-          <Icon name="building" size={16} color="#C3B1E1" />
-          <Text style={[styles.clientName, isSmallScreen && styles.clientNameSmall]}>
-            {quotation.client_name}
+        <View style={styles.errorContainer}>
+          <Icon name="wifi-slash" size={60} color={colors.warning} />
+          <Text style={[styles.errorTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', marginTop: 20 }]}>No Internet Connection</Text>
+          <Text style={[styles.errorMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', marginTop: 8 }]}>
+            Please check your internet connection and try again.
           </Text>
-        </View>
-        
-        <View style={styles.infoGrid}>
-          <View style={styles.infoItem}>
-            <Icon name="calendar" size={12} color="#8E8E93" />
-            <Text style={styles.infoLabel}>Issued Date</Text>
-            <Text style={styles.infoValue}>{formatDate(quotation.issue_date)}</Text>
-          </View>
-          
-          <View style={styles.infoItem}>
-            <Icon name="calendar-day" size={12} color="#8E8E93" />
-            <Text style={styles.infoLabel}>Valid Until</Text>
-            <Text style={[styles.infoValue, isExpired && styles.expiredValue]}>
-              {formatDate(quotation.valid_until)}
-            </Text>
-            {isExpired ? (
-              <Text style={styles.expiryDaysOverdue}>Expired {Math.abs(daysUntilExpiry)} days ago</Text>
-            ) : (
-              <Text style={styles.expiryDays}>Valid for {daysUntilExpiry} more days</Text>
-            )}
-          </View>
-        </View>
-        
-        {quotation && !isExpired && daysUntilExpiry <= 7 && (
-          <View style={styles.expiryWarning}>
-            <Icon name="exclamation-triangle" size={14} color="#f59e0b" />
-            <Text style={styles.expiryWarningText}>
-              {daysUntilExpiry === 0 ? 'Expires today' : `Expires in ${daysUntilExpiry} days`}
-            </Text>
-          </View>
-        )}
-        
-        <View style={styles.amountSection}>
-          <View style={styles.amountRow}>
-            <Text style={styles.amountLabel}>Total Amount</Text>
-            <Text style={styles.amountValue}>{formatCurrency(quotation.total)}</Text>
-          </View>
-          
-          <View style={styles.breakdown}>
-            <View style={styles.breakdownRow}>
-              <Text style={styles.breakdownLabel}>Subtotal</Text>
-              <Text style={styles.breakdownValue}>{formatCurrency(quotation.subtotal)}</Text>
-            </View>
-            
-            {quotation.discount > 0 && (
-              <View style={styles.breakdownRow}>
-                <Text style={styles.breakdownLabel}>Discount</Text>
-                <Text style={[styles.breakdownValue, { color: '#ef4444' }]}>
-                  -{formatCurrency(quotation.discount)}
-                </Text>
-              </View>
-            )}
-          </View>
-        </View>
-      </View>
-    );
-  };
-
-  const renderClientInfo = () => {
-    if (!quotation) return null;
-    
-    return (
-      <View style={[styles.sectionCard, isSmallScreen && styles.sectionCardSmall]}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleContainer}>
-            <Icon name="building" size={18} color="#C3B1E1" />
-            <Text style={[styles.sectionTitle, isSmallScreen && styles.sectionTitleSmall]}>
-              Client Information
-            </Text>
-          </View>
-        </View>
-        
-        <View style={styles.clientInfo}>
-          <View style={styles.clientRow}>
-            <Icon name="user" size={14} color="#8E8E93" />
-            <Text style={styles.clientLabel}>Name:</Text>
-            <Text style={styles.clientValue}>{quotation.client_name}</Text>
-          </View>
-          
-          {quotation.client_company && (
-            <View style={styles.clientRow}>
-              <Icon name="building" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Company:</Text>
-              <Text style={styles.clientValue}>{quotation.client_company}</Text>
-            </View>
-          )}
-          
-          {quotation.client_email && (
-            <View style={styles.clientRow}>
-              <Icon name="envelope" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Email:</Text>
-              <Text style={styles.clientValue}>{quotation.client_email}</Text>
-            </View>
-          )}
-          
-          {quotation.client_phone && (
-            <View style={styles.clientRow}>
-              <Icon name="phone" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Phone:</Text>
-              <Text style={styles.clientValue}>{quotation.client_phone}</Text>
-            </View>
-          )}
-          
-          {quotation.client_address && (
-            <View style={styles.clientRow}>
-              <Icon name="location-dot" size={14} color="#8E8E93" />
-              <Text style={styles.clientLabel}>Address:</Text>
-              <Text style={styles.clientValue}>{quotation.client_address}</Text>
-            </View>
-          )}
-        </View>
-      </View>
-    );
-  };
-
-  const renderItemsTable = () => {
-    if (!quotation) return null;
-    
-    return (
-      <View style={[styles.sectionCard, isSmallScreen && styles.sectionCardSmall]}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleContainer}>
-            <Icon name="list-check" size={18} color="#C3B1E1" />
-            <Text style={[styles.sectionTitle, isSmallScreen && styles.sectionTitleSmall]}>
-              Items
-            </Text>
-          </View>
-        </View>
-        
-        <View style={styles.tableHeader}>
-          <View style={[styles.tableCell, { flex: 3 }]}>
-            <Text style={styles.tableHeaderText}>Description</Text>
-          </View>
-          <View style={[styles.tableCell, { width: 60 }]}>
-            <Text style={styles.tableHeaderText}>Qty</Text>
-          </View>
-          <View style={[styles.tableCell, { width: 100 }]}>
-            <Text style={styles.tableHeaderText}>Price (KES)</Text>
-          </View>
-          <View style={[styles.tableCell, { width: 100 }]}>
-            <Text style={styles.tableHeaderText}>Total (KES)</Text>
-          </View>
-        </View>
-        
-        {quotation.items.map((item, index) => (
-          <View key={item.id || index} style={styles.tableRow}>
-            <View style={[styles.tableCell, { flex: 3 }]}>
-              <Text style={styles.itemDescription}>{item.description}</Text>
-            </View>
-            <View style={[styles.tableCell, { width: 60 }]}>
-              <Text style={styles.itemQuantity}>{item.quantity}</Text>
-            </View>
-            <View style={[styles.tableCell, { width: 100 }]}>
-              <Text style={styles.itemPrice}>{item.price.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</Text>
-            </View>
-            <View style={[styles.tableCell, { width: 100 }]}>
-              <Text style={styles.itemTotal}>{item.total.toLocaleString('en-KE', { minimumFractionDigits: 2 })}</Text>
-            </View>
-          </View>
-        ))}
-        
-        <View style={styles.summarySection}>
-          <View style={styles.summaryRow}>
-            <Text style={styles.summaryLabel}>Subtotal</Text>
-            <Text style={styles.summaryValue}>{formatCurrency(quotation.subtotal)}</Text>
-          </View>
-          
-          {quotation.discount > 0 && (
-            <View style={styles.summaryRow}>
-              <Text style={styles.summaryLabel}>Discount</Text>
-              <Text style={styles.summaryValue}>-{formatCurrency(quotation.discount)}</Text>
-            </View>
-          )}
-          
-          <View style={[styles.summaryRow, styles.totalRow]}>
-            <Text style={styles.totalLabel}>Total Amount</Text>
-            <Text style={styles.totalValue}>{formatCurrency(quotation.total)}</Text>
-          </View>
-        </View>
-      </View>
-    );
-  };
-
-  const renderNotesAndTerms = () => {
-    if (!quotation) return null;
-    
-    return (
-      <View style={[styles.sectionCard, isSmallScreen && styles.sectionCardSmall]}>
-        <View style={styles.sectionHeader}>
-          <View style={styles.sectionTitleContainer}>
-            <Icon name="sticky-note" size={18} color="#C3B1E1" />
-            <Text style={[styles.sectionTitle, isSmallScreen && styles.sectionTitleSmall]}>
-              Notes & Terms
-            </Text>
-          </View>
-        </View>
-        
-        {quotation.notes ? (
-          <View style={styles.notesSection}>
-            <Text style={styles.notesLabel}>Notes:</Text>
-            <Text style={styles.notesText}>{quotation.notes}</Text>
-          </View>
-        ) : null}
-        
-        {quotation.terms && quotation.terms.length > 0 ? (
-          <View style={styles.termsSection}>
-            <Text style={styles.termsLabel}>Terms & Conditions:</Text>
-            {quotation.terms.map((term, index) => (
-              <View key={index} style={styles.termItem}>
-                <Text style={styles.termBullet}>•</Text>
-                <Text style={styles.termText}>{term}</Text>
-              </View>
-            ))}
-          </View>
-        ) : null}
-      </View>
-    );
-  };
-
-  const renderActionButtons = () => {
-    if (!quotation) return null;
-    
-    return (
-      <View style={styles.actionButtons}>
-        <TouchableOpacity 
-          style={[styles.actionButton, styles.pdfButton]}
-          onPress={() => handleAction('download')}
-          disabled={downloadingPDF}
-        >
-          {downloadingPDF ? (
-            <ActivityIndicator size="small" color="#000000" />
-          ) : (
-            <>
-              <Icon name="download" size={18} color="#000000" />
-              <Text style={styles.actionButtonText}>Download PDF</Text>
-            </>
-          )}
-        </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={[styles.actionButton, styles.shareButton]}
-          onPress={() => handleAction('share')}
-          disabled={downloadingPDF}
-        >
-          <Icon name="share" size={18} color="#000000" />
-          <Text style={styles.actionButtonText}>Share</Text>
-        </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={[styles.actionButton, styles.emailButton]}
-          onPress={() => handleAction('send_email')}
-          disabled={sendingEmail}
-        >
-          {sendingEmail ? (
-            <ActivityIndicator size="small" color="#000000" />
-          ) : (
-            <>
-              <Icon name="envelope" size={18} color="#000000" />
-              <Text style={styles.actionButtonText}>Email PDF</Text>
-            </>
-          )}
-        </TouchableOpacity>
-        
-        {quotation.status === 'accepted' && (
           <TouchableOpacity 
-            style={[styles.actionButton, styles.convertButton]}
-            onPress={() => handleAction('convert_to_invoice')}
-            disabled={convertingToInvoice}
+            style={[styles.errorBackButton, { backgroundColor: colors.primary, marginTop: 24 }]} 
+            onPress={loadQuotation}
           >
-            {convertingToInvoice ? (
-              <ActivityIndicator size="small" color="#000000" />
-            ) : (
-              <>
-                <Icon name="file-invoice-dollar" size={18} color="#000000" />
-                <Text style={styles.actionButtonText}>Convert to Invoice</Text>
-              </>
-            )}
+            <Text style={[styles.errorBackButtonText, { fontFamily: 'Orbitron-Bold', fontSize: 14, color: '#FFFFFF' }]}>Try Again</Text>
           </TouchableOpacity>
-        )}
-      </View>
-    );
-  };
-
-  const renderActionsModal = () => {
-    const actions: ActionItem[] = [
-      { label: 'Edit Quotation', icon: 'pen-to-square', color: '#C3B1E1', action: 'edit' },
-      { label: 'Download PDF', icon: 'download', color: '#C3B1E1', action: 'download' },
-      { label: 'Share PDF', icon: 'share', color: '#3b82f6', action: 'share' },
-      { label: 'Send via Email', icon: 'envelope', color: '#3b82f6', action: 'send_email' },
-      { label: 'Duplicate', icon: 'copy', color: '#8b5cf6', action: 'duplicate' },
-      { label: 'Convert to Invoice', icon: 'file-invoice-dollar', color: '#f59e0b', action: 'convert_to_invoice' },
-      { label: 'Update Status', icon: 'check', color: '#C3B1E1', action: 'change_status' },
-      { label: 'Print', icon: 'print', color: '#C3B1E1', action: 'print' },
-    ];
-    
-    return (
-      <Modal
-        visible={showActionsModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowActionsModal(false)}
-      >
-        <TouchableOpacity 
-          style={styles.modalOverlay}
-          activeOpacity={1}
-          onPress={() => setShowActionsModal(false)}
-        >
-          <View style={[styles.modalContent, styles.modalContentSmall]}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Quotation Actions</Text>
-              <TouchableOpacity onPress={() => setShowActionsModal(false)}>
-                <Icon name="times" size={20} color="#8E8E93" />
-              </TouchableOpacity>
-            </View>
-            
-            {quotation && (
-              <View style={styles.modalInfo}>
-                <Text style={styles.modalQuotationNumber}>{quotation.quotation_number}</Text>
-                <Text style={styles.modalClient}>{quotation.client_name}</Text>
-                <Text style={styles.modalAmount}>{formatCurrency(quotation.total)}</Text>
-              </View>
-            )}
-
-            <View style={styles.modalActions}>
-              {actions.map((action, index) => (
-                <TouchableOpacity
-                  key={index}
-                  style={styles.modalActionButton}
-                  onPress={() => handleAction(action.action)}
-                >
-                  <View style={[styles.modalActionIcon, { backgroundColor: `${action.color}15` }]}>
-                    <Icon name={action.icon as any} size={18} color={action.color} />
-                  </View>
-                  <Text style={styles.modalActionText}>{action.label}</Text>
-                </TouchableOpacity>
-              ))}
-              
-              <TouchableOpacity
-                style={[styles.modalActionButton, styles.deleteActionButton]}
-                onPress={() => handleAction('delete')}
-              >
-                <View style={[styles.modalActionIcon, { backgroundColor: '#ef444415' }]}>
-                  <Icon name="trash" size={18} color="#ef4444" />
-                </View>
-                <Text style={[styles.modalActionText, styles.deleteActionText]}>Delete Quotation</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </TouchableOpacity>
-      </Modal>
-    );
-  };
-
-  const renderStatusModal = () => {
-    const statusOptions = [
-      { value: 'pending', label: 'Pending', color: '#f59e0b' },
-      { value: 'accepted', label: 'Accepted', color: '#10b981' },
-      { value: 'rejected', label: 'Rejected', color: '#ef4444' },
-      { value: 'cancelled', label: 'Cancelled', color: '#8E8E93' },
-      { value: 'draft', label: 'Draft', color: '#8E8E93' },
-    ];
-    
-    return (
-      <Modal
-        visible={showStatusModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowStatusModal(false)}
-      >
-        <TouchableOpacity 
-          style={styles.modalOverlay}
-          activeOpacity={1}
-          onPress={() => setShowStatusModal(false)}
-        >
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Update Status</Text>
-              <TouchableOpacity onPress={() => setShowStatusModal(false)}>
-                <Icon name="times" size={20} color="#8E8E93" />
-              </TouchableOpacity>
-            </View>
-            
-            {quotation && (
-              <View style={styles.statusModalContent}>
-                <Text style={styles.statusQuotationNumber}>{quotation.quotation_number}</Text>
-                <Text style={styles.statusClient}>{quotation.client_name}</Text>
-                <Text style={styles.statusCurrent}>
-                  Current Status: <Text style={{ color: getStatusColor(quotation.status).color, fontWeight: '700' }}>
-                    {getStatusColor(quotation.status).text}
-                  </Text>
-                </Text>
-                
-                <View style={styles.statusOptions}>
-                  {statusOptions.map((status) => (
-                    <TouchableOpacity
-                      key={status.value}
-                      style={[
-                        styles.statusOptionButton,
-                        selectedStatus === status.value && styles.statusOptionButtonActive,
-                        { borderColor: status.color }
-                      ]}
-                      onPress={() => setSelectedStatus(status.value)}
-                    >
-                      <View style={[styles.statusOptionDot, { backgroundColor: status.color }]} />
-                      <Text style={[
-                        styles.statusOptionText,
-                        selectedStatus === status.value && styles.statusOptionTextActive
-                      ]}>
-                        {status.label}
-                      </Text>
-                      {selectedStatus === status.value && (
-                        <Icon name="check" size={16} color={status.color} style={styles.statusCheckIcon} />
-                      )}
-                    </TouchableOpacity>
-                  ))}
-                </View>
-                
-                <TouchableOpacity 
-                  style={[styles.updateStatusButton, updating && styles.disabledButton]}
-                  onPress={handleStatusUpdate}
-                  disabled={updating}
-                >
-                  {updating ? (
-                    <ActivityIndicator size="small" color="#000000" />
-                  ) : (
-                    <>
-                      <Icon name="check" size={18} color="#000000" />
-                      <Text style={styles.updateStatusText}>Update Status</Text>
-                    </>
-                  )}
-                </TouchableOpacity>
-              </View>
-            )}
-          </View>
-        </TouchableOpacity>
-      </Modal>
-    );
-  };
-
-  const renderSuccessModal = () => (
-    <Modal
-      visible={showSuccessModal}
-      transparent
-      animationType="fade"
-      onRequestClose={() => setShowSuccessModal(false)}
-    >
-      <View style={styles.successModalOverlay}>
-        <View style={styles.successModalContent}>
-          <View style={styles.successIconContainer}>
-            <Icon name="check-circle" size={60} color="#10b981" />
-          </View>
-          
-          <Text style={styles.successTitle}>Success!</Text>
-          <Text style={styles.successMessage}>{successMessage}</Text>
-          
           <TouchableOpacity 
-            style={styles.successButton}
-            onPress={() => setShowSuccessModal(false)}
+            style={[styles.goBackButton, { borderColor: colors.border, marginTop: 12, backgroundColor: colors.card }]} 
+            onPress={() => router.back()}
           >
-            <Text style={styles.successButtonText}>Continue</Text>
+            <Text style={[styles.goBackButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium', fontSize: 14 }]}>Go Back</Text>
           </TouchableOpacity>
         </View>
-      </View>
-    </Modal>
-  );
+      </SafeAreaView>
+    );
+  }
 
-  if (loading) {
+  // Not Found Error Screen
+  if (error === 'notfound') {
     return (
-      <SafeAreaView style={styles.container}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <View style={[styles.header, { backgroundColor: '#000000' }]}>
-          <View style={styles.headerTop}>
-            <View style={[styles.backButton, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]} />
-            <View style={[styles.menuButton, { backgroundColor: 'rgba(195, 177, 225, 0.1)' }]} />
-          </View>
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Quotation Details</Text>
+          <View style={{ width: 32 }} />
         </View>
-        <ScrollView 
-          style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
-        >
-          <ShimmerInfoCard />
-          <ShimmerSectionCard />
-          <ShimmerSectionCard />
-          <ShimmerSectionCard />
-          <View style={styles.actionButtons}>
-            <ShimmerLine width="100%" height={52} borderRadius={12} />
-            <ShimmerLine width="100%" height={52} borderRadius={12} />
-            <ShimmerLine width="100%" height={52} borderRadius={12} />
-          </View>
+        <View style={styles.errorContainer}>
+          <Icon name="file-quote-right" size={60} color={colors.error} />
+          <Text style={[styles.errorTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', marginTop: 20 }]}>Quotation Not Found</Text>
+          <Text style={[styles.errorMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', marginTop: 8 }]}>
+            The quotation you're looking for doesn't exist or has been deleted.
+          </Text>
+          <TouchableOpacity 
+            style={[styles.errorBackButton, { backgroundColor: colors.primary, marginTop: 24 }]} 
+            onPress={() => router.back()}
+          >
+            <Text style={[styles.errorBackButtonText, { fontFamily: 'Orbitron-Bold', fontSize: 14, color: '#FFFFFF' }]}>Go Back</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // Loading state - show shimmer
+  if (loading && !quotation) {
+    return (
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Quotation Details</Text>
+          <TouchableOpacity style={[styles.iconButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="bars" size={20} color={colors.text} />
+          </TouchableOpacity>
+        </View>
+        <ScrollView contentContainerStyle={styles.scrollContent}>
+          <ShimmerStatusBadge isDark={isDark} />
+          <ShimmerInfoCard isDark={isDark} />
+          <ShimmerTotalCard isDark={isDark} />
+          <ShimmerClientCard isDark={isDark} />
+          <ShimmerItemsCard isDark={isDark} />
+          <ShimmerNotesCard isDark={isDark} />
+          <View style={{ height: 80 }} />
         </ScrollView>
+        <View style={[styles.bottomButtons, { borderTopColor: colors.border, backgroundColor: colors.background, paddingBottom: insets.bottom + 12 }]}>
+          <View style={[styles.actionButton, { backgroundColor: colors.card, borderColor: colors.border, opacity: 0.5, flex: 1 }]}>
+            <Icon name="edit" size={16} color={colors.text} />
+            <Text style={[styles.actionButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Edit Quotation</Text>
+          </View>
+          <View style={[styles.actionButton, { backgroundColor: isDark ? '#FFFFFF' : '#1F2937', opacity: 0.5, flex: 1 }]}>
+            <Icon name="download" size={16} color={isDark ? '#1F2937' : '#FFFFFF'} />
+            <Text style={[styles.actionButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Medium' }]}>Download PDF</Text>
+          </View>
+        </View>
       </SafeAreaView>
     );
   }
 
   if (!quotation) {
     return (
-      <SafeAreaView style={[styles.container, styles.centered]}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <Icon name="quote-right" size={60} color="#8E8E93" />
-        <Text style={styles.errorText}>Quotation not found</Text>
-        <TouchableOpacity 
-          style={styles.backButtonFull}
-          onPress={() => router.back()}
-        >
-          <Text style={styles.backButtonText}>Go Back</Text>
-        </TouchableOpacity>
+      <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+        <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
+        <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+          <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+            <Icon name="arrow-left" size={20} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Quotation Details</Text>
+          <View style={{ width: 32 }} />
+        </View>
+        <View style={styles.errorContainer}>
+          <ActivityIndicator size="large" color={colors.primary} />
+          <Text style={[styles.errorMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', marginTop: 16 }]}>Loading...</Text>
+        </View>
       </SafeAreaView>
     );
   }
 
+  const statusStyle = getStatusStyle(quotation.status);
+
   return (
-    <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
-      {renderNetworkAlert()}
-      {renderHeader()}
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={colors.background} />
       
-      <ScrollView 
-        style={styles.scrollView}
+      {/* Header */}
+      <View style={[styles.header, { borderBottomColor: colors.border, backgroundColor: colors.background }]}>
+        <TouchableOpacity onPress={() => router.back()} style={[styles.backButton, { backgroundColor: `${colors.text}10` }]}>
+          <Icon name="arrow-left" size={20} color={colors.text} />
+        </TouchableOpacity>
+        <Text style={[styles.headerTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Quotation Details</Text>
+        <TouchableOpacity onPress={() => setShowMenuModal(true)} style={[styles.iconButton, { backgroundColor: `${colors.text}10` }]}>
+          <Icon name="bars" size={20} color={colors.text} />
+        </TouchableOpacity>
+      </View>
+
+      <Animated.ScrollView 
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={{ paddingBottom: insets.bottom + 80 }}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.text} />}
+        style={{ opacity: fadeAnim }}
       >
-        {renderQuotationInfoCard()}
-        {renderClientInfo()}
-        {renderItemsTable()}
-        {renderNotesAndTerms()}
-        {renderActionButtons()}
-      </ScrollView>
-      
-      {renderActionsModal()}
-      {renderStatusModal()}
-      {renderSuccessModal()}
+        {/* Status Badge */}
+        <View style={[styles.statusBadge, { backgroundColor: statusStyle.bg, borderColor: statusStyle.border }, !isDark && lightShadow]}>
+          <Icon name={statusStyle.icon} size={14} color={statusStyle.color} />
+          <Text style={[styles.statusBadgeText, { color: statusStyle.color, fontFamily: 'Orbitron-SemiBold' }]}>
+            {quotation.status.toUpperCase()}
+          </Text>
+          {quotation.status !== 'accepted' && quotation.status !== 'rejected' && (
+            <TouchableOpacity 
+              style={[styles.statusAction, { backgroundColor: `${colors.success}20` }]}
+              onPress={() => setShowStatusModal(true)}
+              disabled={updatingStatus}
+            >
+              <Icon name="check" size={12} color={colors.success} />
+              <Text style={[styles.statusActionText, { color: colors.success, fontFamily: 'Orbitron-SemiBold' }]}>Update Status</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {/* Quotation Info Card */}
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <View style={styles.cardRow}>
+            <View style={styles.cardColumn}>
+              <Text style={[styles.cardLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Quotation Number</Text>
+              <Text style={[styles.cardValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{quotation.quotation_number}</Text>
+            </View>
+            <View style={styles.cardColumn}>
+              <Text style={[styles.cardLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Issue Date</Text>
+              <Text style={[styles.cardValue, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>{new Date(quotation.issue_date).toLocaleDateString()}</Text>
+            </View>
+            <View style={styles.cardColumn}>
+              <Text style={[styles.cardLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Valid Until</Text>
+              <Text style={[styles.cardValue, { color: quotation.status === 'expired' ? colors.error : colors.text, fontFamily: 'Orbitron-Medium' }]}>{new Date(quotation.valid_until).toLocaleDateString()}</Text>
+            </View>
+          </View>
+        </View>
+
+        {/* Total Amount Card */}
+        <View style={[styles.totalCard, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <Text style={[styles.totalLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Total Amount:</Text>
+          <Text style={[styles.totalAmount, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(quotation.total)}</Text>
+        </View>
+
+        {/* Client Card */}
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <View style={styles.cardHeader}>
+            <Icon name="user" size={16} color={colors.textMuted} />
+            <Text style={[styles.cardTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Client Information</Text>
+          </View>
+          
+          <View style={styles.infoRow}>
+            <Icon name="user" size={14} color={colors.textMuted} style={styles.infoIcon} />
+            <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Client:</Text>
+            <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{quotation.client_name}</Text>
+          </View>
+          
+          {quotation.client_email && (
+            <View style={styles.infoRow}>
+              <Icon name="envelope" size={14} color={colors.textMuted} style={styles.infoIcon} />
+              <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Email:</Text>
+              <TouchableOpacity onPress={() => Linking.openURL(`mailto:${quotation.client_email}`)}>
+                <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{quotation.client_email}</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          
+          {quotation.client_phone && (
+            <View style={styles.infoRow}>
+              <Icon name="phone" size={14} color={colors.textMuted} style={styles.infoIcon} />
+              <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Phone:</Text>
+              <TouchableOpacity onPress={() => Linking.openURL(`tel:${quotation.client_phone}`)}>
+                <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{quotation.client_phone}</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+          
+          {quotation.client_address && (
+            <View style={styles.infoRow}>
+              <Icon name="location-dot" size={14} color={colors.textMuted} style={styles.infoIcon} />
+              <Text style={[styles.infoLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Address:</Text>
+              <Text style={[styles.infoValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{quotation.client_address}</Text>
+            </View>
+          )}
+        </View>
+
+        {/* Items Card */}
+        <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+          <View style={styles.cardHeader}>
+            <Icon name="shopping-bag" size={16} color={colors.textMuted} />
+            <Text style={[styles.cardTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Order Items</Text>
+            <View style={[styles.itemCount, { backgroundColor: `${colors.textMuted}15` }]}>
+              <Text style={[styles.itemCountText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>{quotation.items.length} items</Text>
+            </View>
+          </View>
+
+          {/* Horizontal Scroll with indicator */}
+          <View>
+            <ScrollView 
+              horizontal 
+              showsHorizontalScrollIndicator={true}
+              persistentScrollbar={true}
+              contentContainerStyle={styles.itemsTableContainer}
+            >
+              <View>
+                <View style={[styles.tableHeader, { borderBottomColor: colors.border }]}>
+                  <Text style={[styles.tableHeaderText, styles.colItem, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Item</Text>
+                  <Text style={[styles.tableHeaderText, styles.colQty, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Qty</Text>
+                  <Text style={[styles.tableHeaderText, styles.colPrice, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Price (KES)</Text>
+                  <Text style={[styles.tableHeaderText, styles.colTotal, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Total (KES)</Text>
+                </View>
+
+                {quotation.items.map((item, index) => (
+                  <View key={item.id || index} style={[styles.itemRow, { borderBottomColor: colors.border }]}>
+                    <View style={styles.colItem}>
+                      <Text style={[styles.itemName, { color: colors.text, fontFamily: 'Orbitron-SemiBold' }]}>{item.name}</Text>
+                      {item.description && item.description !== item.name && (
+                        <Text style={[styles.itemDescription, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{item.description}</Text>
+                      )}
+                    </View>
+                    <Text style={[styles.colQty, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{item.quantity}</Text>
+                    <Text style={[styles.colPrice, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{formatCurrency(item.unit_price)}</Text>
+                    <Text style={[styles.colTotal, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(item.total)}</Text>
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
+            
+            {/* Scroll indicator hint */}
+            <View style={styles.scrollHint}>
+              <Icon name="arrows-left-right" size={12} color={colors.textMuted} />
+              <Text style={[styles.scrollHintText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Swipe horizontally to see all columns</Text>
+            </View>
+          </View>
+
+          <View style={[styles.totalsContainer, { borderTopColor: colors.border }]}>
+            <View style={styles.totalRow}>
+              <Text style={[styles.totalRowLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Subtotal</Text>
+              <Text style={[styles.totalRowValue, { color: colors.text, fontFamily: 'Orbitron-Regular' }]}>{formatCurrency(quotation.subtotal)}</Text>
+            </View>
+            {quotation.discount > 0 && (
+              <View style={styles.totalRow}>
+                <Text style={[styles.totalRowLabel, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>Discount</Text>
+                <Text style={[styles.totalRowValue, { color: colors.error, fontFamily: 'Orbitron-Regular' }]}>-{formatCurrency(quotation.discount)}</Text>
+              </View>
+            )}
+            <View style={[styles.totalRow, styles.grandTotalRow]}>
+              <Text style={[styles.grandTotalLabel, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Grand Total</Text>
+              <Text style={[styles.grandTotalValue, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>{formatCurrency(quotation.total)}</Text>
+            </View>
+          </View>
+        </View>
+
+        {quotation.notes && (
+          <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={styles.cardHeader}>
+              <Icon name="note-sticky" size={16} color={colors.textMuted} />
+              <Text style={[styles.cardTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Notes</Text>
+            </View>
+            <Text style={[styles.notesText, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>{quotation.notes}</Text>
+          </View>
+        )}
+      </Animated.ScrollView>
+
+      {/* Fixed Bottom Buttons with Safe Area - UPDATED Edit button */}
+      <View style={[styles.bottomButtons, { borderTopColor: colors.border, backgroundColor: colors.background, paddingBottom: insets.bottom + 12 }]}>
+        <TouchableOpacity 
+          style={[styles.actionButton, { backgroundColor: colors.card, borderColor: colors.border, flex: 1 }, !isDark && lightShadow]}
+          onPress={() => router.push({ pathname: '/edit-quotation', params: { id: quotation.id } })}
+        >
+          <Icon name="edit" size={16} color={colors.text} />
+          <Text style={[styles.actionButtonText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Edit Quotation</Text>
+        </TouchableOpacity>
+        <TouchableOpacity 
+          style={[styles.actionButton, styles.primaryButton, { backgroundColor: isDark ? '#FFFFFF' : '#1F2937', flex: 1 }]}
+          onPress={() => setShowTemplateModal(true)}
+          disabled={downloadingPdf}
+        >
+          {downloadingPdf ? (
+            <ActivityIndicator size="small" color={isDark ? '#1F2937' : '#FFFFFF'} />
+          ) : (
+            <>
+              <Icon name="download" size={16} color={isDark ? '#1F2937' : '#FFFFFF'} />
+              <Text style={[styles.actionButtonText, { color: isDark ? '#1F2937' : '#FFFFFF', fontFamily: 'Orbitron-Medium' }]}>Download PDF</Text>
+            </>
+          )}
+        </TouchableOpacity>
+      </View>
+
+      {/* Menu Modal */}
+      <Modal visible={showMenuModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowMenuModal(false)}>
+          <View style={[styles.menuModal, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              shareQuotation();
+            }}>
+              <Icon name="share-alt" size={16} color={colors.text} />
+              <Text style={[styles.menuItemText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Share Quotation</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              setShowTemplateModal(true);
+            }}>
+              <Icon name="file-pdf" size={16} color={colors.error} />
+              <Text style={[styles.menuItemText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Download PDF</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              convertToInvoice();
+            }}>
+              <Icon name="file-invoice" size={16} color={colors.success} />
+              <Text style={[styles.menuItemText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Convert to Invoice</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              setShowStatusModal(true);
+            }}>
+              <Icon name="check-circle" size={16} color={colors.warning} />
+              <Text style={[styles.menuItemText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>Update Status</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.menuItem, { borderBottomColor: colors.border }]} onPress={() => {
+              setShowMenuModal(false);
+              setShowDeleteModal(true);
+            }}>
+              <Icon name="trash-alt" size={16} color={colors.error} />
+              <Text style={[styles.menuItemText, { color: colors.error, fontFamily: 'Orbitron-Medium' }]}>Delete Quotation</Text>
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* Status Update Modal */}
+      <Modal visible={showStatusModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowStatusModal(false)}>
+          <View style={[styles.modalContent, { backgroundColor: colors.card, borderColor: colors.border, width: width - 40, maxWidth: 340 }, !isDark && lightShadow]}>
+            <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
+              <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', fontSize: 16 }]}>Update Status</Text>
+              <TouchableOpacity onPress={() => setShowStatusModal(false)}>
+                <Icon name="times" size={16} color={colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+            
+            <View style={styles.statusOptions}>
+              {['pending', 'accepted', 'rejected'].map((status) => {
+                const statusColor = getStatusStyle(status);
+                return (
+                  <TouchableOpacity 
+                    key={status}
+                    style={[styles.statusOption, { borderColor: colors.border }]}
+                    onPress={() => updateQuotationStatus(status as Quotation['status'])}
+                  >
+                    <View style={[styles.statusOptionDot, { backgroundColor: statusColor.color }]} />
+                    <Text style={[styles.statusOptionText, { color: colors.text, fontFamily: 'Orbitron-Medium' }]}>
+                      {status.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* Delete Confirmation Modal */}
+      <Modal visible={showDeleteModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowDeleteModal(false)}>
+          <View style={[styles.deleteModalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.deleteModalIcon, { backgroundColor: `${colors.error}15` }]}>
+              <Icon name="trash-alt" size={40} color={colors.error} />
+            </View>
+            <Text style={[styles.deleteModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Delete Quotation</Text>
+            <Text style={[styles.deleteModalMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              Are you sure you want to delete quotation #{quotation.quotation_number}? This action cannot be undone.
+            </Text>
+            <View style={styles.deleteModalActions}>
+              <TouchableOpacity 
+                style={[styles.deleteModalCancelButton, { borderColor: colors.border }]}
+                onPress={() => setShowDeleteModal(false)}
+              >
+                <Text style={[styles.deleteModalCancelText, { color: colors.textMuted, fontFamily: 'Orbitron-Medium' }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity 
+                style={[styles.deleteModalConfirmButton, { backgroundColor: colors.error }]}
+                onPress={deleteQuotation}
+                disabled={deleting}
+              >
+                {deleting ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={[styles.deleteModalConfirmText, { color: '#FFFFFF', fontFamily: 'Orbitron-Bold' }]}>Delete</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* Success Modal */}
+      <Modal visible={showSuccessModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1}>
+          <View style={[styles.successModalContent, { backgroundColor: colors.card, borderColor: colors.border }, !isDark && lightShadow]}>
+            <View style={[styles.successModalIcon, { backgroundColor: `${colors.success}15` }]}>
+              <Icon name="check-circle" size={50} color={colors.success} />
+            </View>
+            <Text style={[styles.successModalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold' }]}>Success!</Text>
+            <Text style={[styles.successModalMessage, { color: colors.textMuted, fontFamily: 'Orbitron-Regular' }]}>
+              Operation completed successfully.
+            </Text>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* Template Selection Modal */}
+      <Modal visible={showTemplateModal} transparent animationType="fade">
+        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setShowTemplateModal(false)}>
+          <View style={[styles.modalContent, { backgroundColor: colors.card, borderColor: colors.border, width: width - 40, maxWidth: 340 }, !isDark && lightShadow]}>
+            <View style={[styles.modalHeader, { borderBottomColor: colors.border }]}>
+              <Text style={[styles.modalTitle, { color: colors.text, fontFamily: 'Orbitron-Bold', fontSize: 16 }]}>Select PDF Template</Text>
+              <TouchableOpacity onPress={() => setShowTemplateModal(false)}>
+                <Icon name="times" size={16} color={colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+            
+            <View style={styles.templateOptions}>
+              <TouchableOpacity 
+                style={[styles.templateOption, { borderColor: colors.border, flexDirection: 'row', alignItems: 'center', padding: 12 }]}
+                onPress={() => handleDownloadPDF('default')}
+              >
+                <View style={[styles.templatePreview, { width: 40, height: 40, borderRadius: 6, backgroundColor: '#001F3D', borderColor: '#E5E7EB', alignItems: 'center', justifyContent: 'center' }]}>
+                  <View style={{ width: 20, height: 20, backgroundColor: '#4ea8de', borderRadius: 4 }} />
+                </View>
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={[styles.templateName, { color: colors.text, fontFamily: 'Orbitron-Medium', fontSize: 14 }]}>Default Template</Text>
+                  <Text style={[styles.templateDesc, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', fontSize: 11 }]}>Dark Blue & Light Blue theme</Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              </TouchableOpacity>
+              
+              <TouchableOpacity 
+                style={[styles.templateOption, { borderColor: colors.border, flexDirection: 'row', alignItems: 'center', padding: 12 }]}
+                onPress={() => handleDownloadPDF('modern')}
+              >
+                <View style={[styles.templatePreview, { width: 40, height: 40, borderRadius: 6, backgroundColor: '#000000', borderColor: '#333333', alignItems: 'center', justifyContent: 'center' }]}>
+                  <View style={{ width: 20, height: 20, backgroundColor: '#6B7280', borderRadius: 4 }} />
+                </View>
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={[styles.templateName, { color: colors.text, fontFamily: 'Orbitron-Medium', fontSize: 14 }]}>Modern Template</Text>
+                  <Text style={[styles.templateDesc, { color: colors.textMuted, fontFamily: 'Orbitron-Regular', fontSize: 11 }]}>Black & Grey theme</Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#000000',
-  },
-  centered: {
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  errorText: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-    marginTop: 20,
-    marginBottom: 20,
-  },
-  backButtonFull: {
-    backgroundColor: '#C3B1E1',
-    paddingHorizontal: 24,
-    paddingVertical: 14,
-    borderRadius: 8,
-  },
-  backButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  networkAlert: {
-    marginHorizontal: 20,
-    marginTop: 12,
-    marginBottom: 8,
-    borderRadius: 10,
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
-  networkAlertContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  networkAlertIcon: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 12,
-  },
-  networkAlertText: {
-    flex: 1,
-  },
-  networkAlertTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    marginBottom: 2,
-  },
-  networkAlertMessage: {
-    color: 'rgba(255, 255, 255, 0.8)',
-    fontSize: 12,
-    lineHeight: 16,
-  },
-  networkAlertClose: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginLeft: 8,
-  },
-  offlineBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: 'rgba(239, 68, 68, 0.1)',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginTop: 8,
-    gap: 4,
-  },
-  offlineBadgeText: {
-    color: '#ef4444',
-    fontSize: 10,
-    fontWeight: '600',
-  },
+  container: { flex: 1 },
   header: {
-    backgroundColor: '#000000',
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    paddingBottom: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  headerSmall: {
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 12,
-  },
-  headerTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
   },
   backButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  menuButton: {
+  headerTitle: { fontSize: 18, fontWeight: '600' },
+  iconButton: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    backgroundColor: 'rgba(195, 177, 225, 0.1)',
+    borderRadius: 7,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  scrollView: {
-    flex: 1,
-  },
-  scrollContent: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 100,
-    gap: 16,
-  },
-  infoCard: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: '#24262B',
-  },
-  infoCardSmall: {
-    padding: 16,
-  },
-  quotationHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  quotationNumberContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  quotationNumber: {
-    color: '#C3B1E1',
-    fontSize: 24,
-    fontWeight: '700',
-  },
-  quotationNumberSmall: {
-    fontSize: 20,
-  },
+  scrollContent: { paddingBottom: 0 },
   statusBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
+    gap: 6,
+    marginHorizontal: 16,
+    marginTop: 16,
+    marginBottom: 12,
+    paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 20,
-    gap: 6,
-  },
-  statusText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  expiredText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  clientNameContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 20,
-    paddingBottom: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  clientName: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  clientNameSmall: {
-    fontSize: 16,
-  },
-  infoGrid: {
-    flexDirection: 'row',
-    gap: 20,
-    marginBottom: 20,
-  },
-  infoItem: {
-    flex: 1,
-  },
-  infoLabel: {
-    color: '#8E8E93',
-    fontSize: 11,
-    marginTop: 6,
-    marginBottom: 4,
-  },
-  infoValue: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  expiredValue: {
-    color: '#ef4444',
-  },
-  expiryDays: {
-    color: '#10b981',
-    fontSize: 11,
-    marginTop: 4,
-  },
-  expiryDaysOverdue: {
-    color: '#ef4444',
-    fontSize: 11,
-    marginTop: 4,
-  },
-  expiryWarning: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 20,
-    padding: 12,
-    backgroundColor: 'rgba(245, 158, 11, 0.1)',
-    borderRadius: 10,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.3)',
+    alignSelf: 'flex-start',
   },
-  expiryWarningText: {
-    color: '#f59e0b',
-    fontSize: 13,
-    fontWeight: '500',
+  statusBadgeText: { fontSize: 11, fontWeight: '600', letterSpacing: 0.5 },
+  statusAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginLeft: 8,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
   },
-  amountSection: {
-    gap: 16,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: '#24262B',
+  statusActionText: { fontSize: 10, fontWeight: '600' },
+  card: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    padding: 14,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  amountRow: {
+  cardRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  cardColumn: { flex: 1 },
+  cardLabel: { fontSize: 10, marginBottom: 4 },
+  cardValue: { fontSize: 14, fontWeight: '500' },
+  cardHeader: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 12 },
+  cardTitle: { fontSize: 14, fontWeight: '600', flex: 1 },
+  totalCard: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-  },
-  amountLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-  },
-  amountValue: {
-    color: '#C3B1E1',
-    fontSize: 24,
-    fontWeight: '700',
-  },
-  breakdown: {
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
-    borderRadius: 10,
-    padding: 12,
-    gap: 6,
-  },
-  breakdownRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  breakdownLabel: {
-    color: '#8E8E93',
-    fontSize: 13,
-  },
-  breakdownValue: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  sectionCard: {
-    backgroundColor: '#000000',
-    borderRadius: 16,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: '#24262B',
-  },
-  sectionCardSmall: {
+    marginHorizontal: 16,
+    marginBottom: 12,
     padding: 16,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  sectionHeader: {
+  totalLabel: { fontSize: 14, fontWeight: '500' },
+  totalAmount: { fontSize: 22, fontWeight: '700' },
+  infoRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
+  infoIcon: { width: 16, marginRight: 6 },
+  infoLabel: { fontSize: 12, fontWeight: '500', width: 55, marginRight: 4 },
+  infoValue: { fontSize: 12, flex: 1 },
+  itemCount: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
+  itemCountText: { fontSize: 10, fontWeight: '500' },
+  itemsTableContainer: { minWidth: 450 },
+  tableHeader: { flexDirection: 'row', paddingBottom: 8, marginBottom: 8, borderBottomWidth: 1 },
+  tableHeaderText: { fontSize: 10, fontWeight: '600' },
+  itemRow: { flexDirection: 'row', paddingVertical: 10, borderBottomWidth: 0.5 },
+  colItem: { width: 200, paddingRight: 10 },
+  colQty: { width: 50, textAlign: 'center' },
+  colPrice: { width: 100, textAlign: 'right', paddingRight: 10 },
+  colTotal: { width: 100, textAlign: 'right' },
+  itemName: { fontSize: 13, fontWeight: '600', marginBottom: 2 },
+  itemDescription: { fontSize: 11 },
+  totalsContainer: { marginTop: 12, paddingTop: 12, borderTopWidth: 1 },
+  totalRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
+  totalRowLabel: { fontSize: 12 },
+  totalRowValue: { fontSize: 12 },
+  grandTotalRow: { marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#E5E7EB' },
+  grandTotalLabel: { fontSize: 14, fontWeight: '700' },
+  grandTotalValue: { fontSize: 18, fontWeight: '700' },
+  notesText: { fontSize: 12, lineHeight: 18 },
+  scrollHint: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 20,
-  },
-  sectionTitleContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  sectionTitle: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  sectionTitleSmall: {
-    fontSize: 16,
-  },
-  clientInfo: {
-    gap: 12,
-  },
-  clientRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  clientLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    width: 80,
-  },
-  clientValue: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    flex: 1,
-    lineHeight: 20,
-  },
-  tableHeader: {
-    flexDirection: 'row',
-    paddingBottom: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-    marginBottom: 10,
-  },
-  tableCell: {
     justifyContent: 'center',
-  },
-  tableHeaderText: {
-    color: '#C3B1E1',
-    fontSize: 11,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-  },
-  tableRow: {
-    flexDirection: 'row',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-  },
-  itemDescription: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  itemQuantity: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    textAlign: 'center',
-  },
-  itemPrice: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    textAlign: 'right',
-  },
-  itemTotal: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '600',
-    textAlign: 'right',
-  },
-  summarySection: {
-    marginTop: 20,
-    paddingTop: 20,
-    borderTopWidth: 1,
-    borderTopColor: '#24262B',
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  summaryLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-  },
-  summaryValue: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '500',
-  },
-  totalRow: {
+    gap: 8,
     marginTop: 12,
+    paddingVertical: 8,
+  },
+  scrollHintText: {
+    fontSize: 11,
+  },
+  bottomButtons: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
     paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: '#475569',
-  },
-  totalLabel: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  totalValue: {
-    color: '#10b981',
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  notesSection: {
-    marginBottom: 20,
-  },
-  notesLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  notesText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  termsSection: {
-    marginTop: 20,
-  },
-  termsLabel: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 12,
-  },
-  termItem: {
-    flexDirection: 'row',
-    marginBottom: 8,
-  },
-  termBullet: {
-    color: '#C3B1E1',
-    fontSize: 16,
-    marginRight: 10,
-  },
-  termText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    flex: 1,
-    lineHeight: 20,
-  },
-  actionButtons: {
-    gap: 12,
-    marginBottom: 20,
   },
   actionButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 12,
-    paddingHorizontal: 24,
-    paddingVertical: 16,
-    borderRadius: 12,
+    gap: 6,
+    paddingVertical: 12,
+    borderRadius: 7,
+    borderWidth: 1,
   },
-  pdfButton: {
-    backgroundColor: '#f59e0b',
-  },
-  shareButton: {
-    backgroundColor: '#3b82f6',
-  },
-  emailButton: {
-    backgroundColor: '#8b5cf6',
-  },
-  convertButton: {
-    backgroundColor: '#10b981',
-  },
-  actionButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
-  },
+  primaryButton: { borderWidth: 0 },
+  actionButtonText: { fontSize: 13, fontWeight: '500' },
+  errorContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  errorTitle: { fontSize: 20, fontWeight: '700', textAlign: 'center' },
+  errorMessage: { fontSize: 14, textAlign: 'center', paddingHorizontal: 20 },
+  errorBackButton: { paddingHorizontal: 24, paddingVertical: 12, borderRadius: 7 },
+  errorBackButtonText: { fontSize: 14, fontWeight: '600' },
+  goBackButton: { paddingHorizontal: 24, paddingVertical: 12, borderRadius: 7, borderWidth: 1 },
+  goBackButtonText: { fontSize: 14, fontWeight: '500' },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
+    backgroundColor: 'rgba(0,0,0,0.8)',
     justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: 20,
+    padding: 20,
   },
-  modalContent: {
-    backgroundColor: '#15171C',
-    borderRadius: 16,
-    width: '85%',
-    maxWidth: 400,
+  menuModal: {
+    position: 'absolute',
+    top: 100,
+    right: 16,
+    width: 200,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#24262B',
     overflow: 'hidden',
   },
-  modalContentSmall: {
-    maxWidth: 350,
+  menuItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+    borderBottomWidth: 0.5,
   },
+  menuItemText: { fontSize: 13, fontWeight: '500' },
+  modalContent: { borderRadius: 12, borderWidth: 1, overflow: 'hidden' },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: 16,
+    padding: 14,
     borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
   },
-  modalTitle: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  modalInfo: {
-    padding: 16,
+  modalTitle: { fontSize: 14, fontWeight: '600' },
+  templateOptions: { padding: 12, gap: 8 },
+  templateOption: { borderRadius: 8, borderWidth: 1 },
+  templatePreview: { width: 40, height: 40, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
+  templateName: { fontSize: 14, fontWeight: '600' },
+  templateDesc: { fontSize: 11 },
+  statusOptions: { padding: 16, gap: 12 },
+  statusOption: {
+    flexDirection: 'row',
     alignItems: 'center',
-    borderBottomWidth: 1,
-    borderBottomColor: '#24262B',
-    gap: 4,
-  },
-  modalQuotationNumber: {
-    color: '#C3B1E1',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  modalClient: {
-    color: '#FFFFFF',
-    fontSize: 13,
-  },
-  modalAmount: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  modalActions: {
+    gap: 12,
     padding: 12,
-  },
-  modalActionButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(36, 38, 43, 0.5)',
-  },
-  deleteActionButton: {
-    borderBottomWidth: 0,
-    marginTop: 0,
-  },
-  modalActionIcon: {
-    width: 32,
-    height: 32,
     borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  modalActionText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    flex: 1,
-  },
-  deleteActionText: {
-    color: '#ef4444',
-  },
-  statusModalContent: {
-    padding: 20,
-    alignItems: 'center',
-  },
-  statusQuotationNumber: {
-    color: '#C3B1E1',
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 4,
-  },
-  statusClient: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  statusCurrent: {
-    color: '#8E8E93',
-    fontSize: 14,
-    marginBottom: 24,
-  },
-  statusOptions: {
-    width: '100%',
-    gap: 10,
-    marginBottom: 24,
-  },
-  statusOptionButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#24262B',
-    backgroundColor: 'rgba(36, 38, 43, 0.5)',
   },
-  statusOptionButtonActive: {
-    backgroundColor: 'rgba(16, 185, 129, 0.1)',
-    borderWidth: 2,
-  },
-  statusOptionDot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-  },
-  statusOptionText: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    flex: 1,
-  },
-  statusOptionTextActive: {
-    fontWeight: '600',
-  },
-  statusCheckIcon: {
-    marginLeft: 'auto',
-  },
-  updateStatusButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 10,
-    backgroundColor: '#10b981',
-    paddingHorizontal: 24,
-    paddingVertical: 16,
-    borderRadius: 10,
-    width: '100%',
-  },
-  disabledButton: {
-    opacity: 0.7,
-  },
-  updateStatusText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  successModalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.8)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-  },
-  successModalContent: {
-    backgroundColor: '#15171C',
-    borderRadius: 20,
-    padding: 30,
-    alignItems: 'center',
+  statusOptionDot: { width: 12, height: 12, borderRadius: 6 },
+  statusOptionText: { fontSize: 14, fontWeight: '500' },
+  deleteModalContent: {
+    width: width - 40,
+    maxWidth: 340,
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#24262B',
-    width: '100%',
-    maxWidth: 400,
+    padding: 24,
+    alignItems: 'center',
   },
-  successIconContainer: {
+  deleteModalIcon: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
     marginBottom: 20,
   },
-  successTitle: {
-    color: '#10b981',
-    fontSize: 24,
-    fontWeight: '700',
-    marginBottom: 16,
-  },
-  successMessage: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    textAlign: 'center',
-    marginBottom: 24,
-    lineHeight: 24,
-  },
-  successButton: {
-    backgroundColor: '#10b981',
-    paddingHorizontal: 32,
-    paddingVertical: 16,
-    borderRadius: 10,
-    width: '100%',
+  deleteModalTitle: { fontSize: 20, fontWeight: '700', marginBottom: 12 },
+  deleteModalMessage: { fontSize: 14, textAlign: 'center', lineHeight: 20, marginBottom: 24 },
+  deleteModalActions: { flexDirection: 'row', gap: 12, width: '100%' },
+  deleteModalCancelButton: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 8,
+    borderWidth: 1,
     alignItems: 'center',
   },
-  successButtonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
+  deleteModalCancelText: { fontSize: 14, fontWeight: '600' },
+  deleteModalConfirmButton: { flex: 1, paddingVertical: 12, borderRadius: 8, alignItems: 'center' },
+  deleteModalConfirmText: { fontSize: 14, fontWeight: '700' },
+  successModalContent: {
+    width: width - 40,
+    maxWidth: 340,
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 24,
+    alignItems: 'center',
   },
+  successModalIcon: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 20,
+  },
+  successModalTitle: { fontSize: 18, fontWeight: '700', marginBottom: 12, textAlign: 'center' },
+  successModalMessage: { fontSize: 14, textAlign: 'center', lineHeight: 20 },
 });

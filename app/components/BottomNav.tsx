@@ -5,11 +5,11 @@ import {
   StyleSheet,
   TouchableOpacity,
   Dimensions,
-  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { usePathname, useRouter } from 'expo-router';
 import Icon from 'react-native-vector-icons/FontAwesome6';
+import { useTheme } from '../contexts/ThemeContext';
 
 const { width } = Dimensions.get('window');
 
@@ -17,81 +17,52 @@ export default function BottomNav() {
   const router = useRouter();
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
+  const { colors, isDark } = useTheme();
+
   const isActive = (path: string) => pathname === path;
 
   const navItems = [
-    { 
-      id: 'home', 
-      label: 'Home', 
-      icon: 'house', 
-      path: '/' 
-    },
-    { 
-      id: 'invoices', 
-      label: 'Invoices', 
-      icon: 'file-invoice-dollar', 
-      path: '/invoices' 
-    },
-    { 
-      id: 'create', 
-      label: 'Create', 
-      icon: 'plus', 
-      path: null,
-      isFAB: true 
-    },
-    { 
-      id: 'quotations', 
-      label: 'Quotes', 
-      icon: 'quote-right', 
-      path: '/quotations' 
-    },
-    { 
-      id: 'more', 
-      label: 'More', 
-      icon: 'bars', 
-      path: '/more' 
-    },
+    { id: 'home', label: 'Home', icon: 'house', path: '/' },
+    { id: 'invoices', label: 'Invoices', icon: 'file-invoice', path: '/invoices' },
+    { id: 'create', label: 'Create', icon: 'plus', path: null, isFAB: true },
+    { id: 'quotations', label: 'Quotes', icon: 'quote-right', path: '/quotations' },
+    { id: 'more', label: 'More', icon: 'bars', path: '/more' },
   ];
 
   const handleNavigation = (item: any) => {
     if (item.path && !item.isFAB) {
-      router.push(item.path);
+      if (item.path === '/') {
+        router.replace('/');
+      } else {
+        router.push(item.path);
+      }
     } else if (item.isFAB) {
       router.push('/create-options');
     }
   };
 
   const isSmallScreen = width < 375;
-  const isMediumScreen = width < 414;
-
-  // Calculate equal spacing for 5 items (including FAB position)
-  const containerWidth = isSmallScreen ? width - 30 : width - 40;
+  const containerWidth = isSmallScreen ? width - 24 : width - 32;
   const itemWidth = containerWidth / 5;
 
   return (
-    <View style={[styles.fixedContainer, { paddingBottom: insets.bottom + 8 }]}>
-      <View style={[styles.container, isSmallScreen && styles.containerSmall, { width: containerWidth }]}>
+    <View style={[styles.fixedContainer, { bottom: insets.bottom + 5 }]}>
+      <View style={[styles.container, { width: containerWidth, backgroundColor: colors.card, borderColor: colors.border }]}>
         <View style={styles.navWrapper}>
           {navItems.map((item) => {
             if (item.isFAB) {
               return (
-                <View 
-                  key={item.id} 
-                  style={[
-                    styles.fabContainer,
-                    { width: itemWidth }
-                  ]}
-                >
+                <View key={item.id} style={[styles.fabContainer, { width: itemWidth }]}>
                   <TouchableOpacity
-                    style={[styles.fabButton, isSmallScreen && styles.fabButtonSmall]}
-                    onPress={() => router.push('/create-options')}
-                    activeOpacity={0.9}
+                    style={[
+                      styles.fabButton,
+                      isSmallScreen && styles.fabButtonSmall,
+                      { backgroundColor: colors.text, borderColor: colors.border }
+                    ]}
+                    onPress={() => handleNavigation(item)}
+                    activeOpacity={0.8}
                   >
-                    <Icon 
-                      name="plus" 
-                      size={isSmallScreen ? 22 : 24} 
-                      color="#000000" 
-                    />
+                    <Icon name="plus" size={isSmallScreen ? 28 : 32} color={colors.background} />
                   </TouchableOpacity>
                 </View>
               );
@@ -102,27 +73,21 @@ export default function BottomNav() {
             return (
               <TouchableOpacity
                 key={item.id}
-                style={[
-                  styles.navItem,
-                  active && styles.navItemActive,
-                  isSmallScreen && styles.navItemSmall,
-                  { width: itemWidth }
-                ]}
+                style={[styles.navItem, { width: itemWidth }]}
                 onPress={() => handleNavigation(item)}
                 activeOpacity={0.7}
               >
-                <Icon
-                  name={item.icon}
-                  size={isMediumScreen ? 18 : 20}
-                  color={active ? '#C3B1E1' : '#8E8E93'}
-                  style={styles.navIcon}
+                <Icon 
+                  name={item.icon} 
+                  size={20} 
+                  color={active ? colors.text : colors.textMuted} 
+                  style={styles.navIcon} 
                 />
-                <Text
+                <Text 
                   style={[
-                    styles.navLabel,
-                    isSmallScreen && styles.navLabelSmall,
-                    active && styles.navLabelActive
-                  ]}
+                    styles.navLabel, 
+                    { color: active ? colors.text : colors.textMuted }
+                  ]} 
                   numberOfLines={1}
                 >
                   {item.label}
@@ -139,95 +104,69 @@ export default function BottomNav() {
 const styles = StyleSheet.create({
   fixedContainer: {
     position: 'absolute',
-    bottom: 0,
     left: 0,
     right: 0,
     alignItems: 'center',
     backgroundColor: 'transparent',
   },
   container: {
-    backgroundColor: '#000000',
-    borderWidth: 2,
-    borderColor: '#24262B',
+    borderWidth: 1,
     borderRadius: 10,
-    paddingVertical: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 10,
-    elevation: 20,
-  },
-  containerSmall: {
-    paddingVertical: 5,
-    borderRadius: 25,
+    shadowOpacity: 0.15,
+    shadowRadius: 12,
+    elevation: 10,
   },
   navWrapper: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    position: 'relative',
-    height: 43,
+    height: 40,
   },
   fabContainer: {
     alignItems: 'center',
     justifyContent: 'center',
-    height: '100%',
     position: 'relative',
+    marginTop: -20,
+    zIndex: 10,
   },
   navItem: {
     alignItems: 'center',
     justifyContent: 'center',
-    height: 52,
+    height: 40,
     borderRadius: 12,
     paddingHorizontal: 4,
   },
-  navItemActive: {
-    backgroundColor: 'rgba(195, 177, 225, 0.15)',
-    borderRadius: 12,
-  },
-  navItemSmall: {
-    height: 48,
-  },
   navIcon: {
-    marginBottom: 3,
+    marginBottom: 2,
   },
   navLabel: {
-    color: '#8E8E93',
     fontSize: 10,
     fontWeight: '500',
     textAlign: 'center',
   },
-  navLabelSmall: {
-    fontSize: 9,
-  },
-  navLabelActive: {
-    color: '#C3B1E1',
-    fontWeight: '600',
-  },
   fabButton: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: '#FFFFFF',
+    width: 64,
+    height: 64,
+    borderRadius: 32,
     justifyContent: 'center',
     alignItems: 'center',
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
+    shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.3,
-    shadowRadius: 12,
+    shadowRadius: 10,
     elevation: 15,
     borderWidth: 2,
-    borderColor: '#C3B1E1',
-    position: 'absolute',
-    top: -20,
-    left: '50%',
-    transform: [{ translateX: -26 }],
+    marginTop: -20,
+    overflow: 'visible',
   },
   fabButtonSmall: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    transform: [{ translateX: -24 }],
-    top: -18,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    marginTop: -16,
   },
 });
